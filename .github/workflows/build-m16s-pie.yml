@@ -1,10 +1,11 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 8 版
+# M16S 安卓 9 云编译流程 · 第 9 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 8 版相对第 7 版只改两处，都是正式编译刚启动时暴露的新环境坑：
-#   1. 装环境那步补一个旧终端库（老编译器启动要它）
-#   2. 编译那步关掉语言环境、并把源码自带的旧分词工具换成系统新的
+# 第 9 版相对第 8 版只改一处：装环境那步再补一个旧终端库。
+#   第 8 版补的那个（libtinfo.so.5）已经生效；
+#   这次编译到 5% 撞上另一套更老的编译器，要的是 libncurses.so.5。
+#   两个是同一家子的库，补齐即可。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -98,6 +99,14 @@ jobs:
             curl -fL --retry 2 --connect-timeout 20 -o /tmp/libtinfo5.deb \
               http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb
             sudo dpkg -i /tmp/libtinfo5.deb
+          fi
+          # 第 9 版补：另一套更老的编译器要的旧终端库（libncurses.so.5）
+          # 和上面是同一家子，单独装，装不上再从 Ubuntu 旧包兜底
+          if ! sudo apt-get install -y --no-install-recommends libncurses5; then
+            echo "源里没有 libncurses5，从 Ubuntu 旧包兜底"
+            curl -fL --retry 2 --connect-timeout 20 -o /tmp/libncurses5.deb \
+              http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2ubuntu0.1_amd64.deb
+            sudo dpkg -i /tmp/libncurses5.deb
           fi
           # 让 python 这条命令指向 python2
           sudo ln -sf /usr/bin/python2 /usr/bin/python
