@@ -1,6 +1,9 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 1 版
+# M16S 安卓 9 云编译流程 · 第 2 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
+#
+# 第 2 版相对第 1 版只改了一处：装环境那一步去掉两个找不到的老包名，
+# 并让安装失败直接报出来，不再被悄悄跳过。其余一行没动。
 #
 # 这份文件干什么（按顺序）：
 #   1. 你在网页上点一下「运行工作流」，它才开始跑（不会自动触发）
@@ -85,15 +88,19 @@ jobs:
           # git-lfs：拉大文件用的（老安卓源码里有大文件走这个）
           # python2：老编译脚本只认 2.7，用 3.x 会报错
           # openjdk-8：老安卓编译用的 Java 8
+          #
+          # 第 2 版说明：去掉了两个在这版系统上找不到的老包名
+          #   python-networkx（老名字，这版系统里没有，编译用不上它）
+          #   exfat-fuse（这版系统已自带同类功能，不用单独装）
+          # 同时去掉行尾的跳过失败，万一还有找不到的包，会直接红字报出名字
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
             bison g++-multilib git gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
-            device-tree-compiler liblz4-tool libxml2-utils \
-            python-networkx exfat-fuse || true
+            device-tree-compiler liblz4-tool
           # 让 python 这条命令指向 python2
-          sudo ln -sf /usr/bin/python2 /usr/bin/python || true
-          python --version || true
+          sudo ln -sf /usr/bin/python2 /usr/bin/python
+          python --version
           git lfs install
           # repo = 谷歌出的「按清单批量拉源码」的小工具
           mkdir -p "$HOME/bin"
