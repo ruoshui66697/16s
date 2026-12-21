@@ -1,0 +1,5 @@
+# recovery（恢复模式）用的挂载表，system 作根分区的版本
+# 与 recovery.fstab 二选一，由 BOARD_BUILD_SYSTEM_ROOT_IMAGE 决定
+/dev/block/system   /          ext4   ro,barrier=1   wait
+/dev/block/cache    /cache     ext4   noatime,nosuid,nodev   wait,check
+/dev/block/data     /data      ext4   noatime,nosuid,nodev   wait,check
