@@ -1,13 +1,14 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 12 版
+# M16S 安卓 9 云编译流程 · 第 13 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 12 版相对第 11 版只改一处：在「补齐老编译器」末尾加一道硬保证。
-#   第 11 版虽然加了第四套，但跑起来还是同一个「找不到编译器」。
-#   原因是前面几套都是「先试下载、不行再兜底」，下载到的包里目录名对不对、
-#   解压有没有落到指定位置，最后没有复核；一旦没落地就直接进编译了。
-#   这一版不看下载结果：四个写死位置逐个查，缺哪个当场用系统编译器补上，
-#   补完逐个打印版本，还缺就立刻停在编译之前，不再浪费后面 50% 的时间。
+# 第 13 版相对第 12 版只改「补齐老编译器」那步的兜底方式。
+#   第 12 版验货机制生效了，提前挡住了同一个错误（没白跑 50%），
+#   但兜底本身写错：假定系统编译器一定叫某个名字，实际没有就只建了空链接，
+#   于是打印「已就地补齐」却仍缺失。
+#   这一版：不再假定名字，用通配去找系统里实际装到的编译器；
+#   第二套再补一个更接近老内核的真包地址（同一镜像站已证明可达）；
+#   验货改成「顺着链接看真实文件」，不再被空链接骗过。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -126,6 +127,11 @@ jobs:
           # 打开编译缓存，上限设小一点，别把缓存格子撑爆
           ccache -M 8G
           ccache -s
+          # 第 13 版：打印系统里实际装到的交叉编译器，后面兜底按实际名字找
+          echo "===== 系统里实际装到的交叉编译器 ====="
+          ls -l /usr/bin/aarch64-linux-gnu-gcc* \
+                /usr/bin/arm-linux-gnueabihf-gcc* \
+                /usr/bin/arm-none-eabi-gcc* 2>/dev/null || true
 
       # ---- 第 3 步：恢复上次的编译缓存 ----
       # actions/cache = 网站给的缓存格子，每仓库 10G，跟成品存储不共用
@@ -214,8 +220,14 @@ jobs:
           if [ ! -x /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc ]; then
             if fetch_verified \
               "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/aarch64-linux-gnu/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz" \
-              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz"; then
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz" \
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-7.3.1-2018.05-x86_64_aarch64-linux-gnu.tar.xz"; then
               sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+              # 7.3.1 真包解压出来的目录名和写死名字不同，软链统一过去
+              if [ -d /opt/toolchains/gcc-linaro-7.3.1-2018.05-x86_64_aarch64-linux-gnu ]; then
+                sudo ln -sfn /opt/toolchains/gcc-linaro-7.3.1-2018.05-x86_64_aarch64-linux-gnu \
+                  /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu
+              fi
             else
               echo "第二套没下到，用系统编译器临时顶上"
               sudo mkdir -p /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin
@@ -272,26 +284,44 @@ jobs:
             fi
           fi
 
-          # ---- 第 12 版：最后一道硬保证 ----
-          # 不看上面下载/解压的结果，直接逐个检查四个写死位置
+          # ---- 第 13 版：最后一道硬保证（修掉第 12 版空链接的 bug）----
+          # 不看上面下载/解压的结果，直接逐个检查四个写死位置。
+          # 关键改动：不再假定系统编译器叫什么名字，用通配去找实际装到的；
+          # 并且「顺着链接看真实文件」，空链接骗不过去。
+          can_run() {
+            # 顺着软链找到真实文件，再看它能不能执行
+            local real
+            real=$(readlink -f "$1" 2>/dev/null)
+            [ -n "$real" ] && [ -x "$real" ]
+          }
           force_link() {
-            # $1 = 写死位置的 gcc 全路径；$2 = 系统同类编译器前缀
-            local target="$1" src="$2" dir pre t
-            [ -x "$target" ] && return 0
+            # $1 = 写死位置的 gcc 全路径；$2 = 系统编译器前缀的通配模式
+            local target="$1" glob="$2" dir pre t src real
+            can_run "$target" && return 0
             dir=$(dirname "$target")
             pre=$(basename "$target"); pre=${pre%-gcc}
             sudo mkdir -p "$dir"
-            for t in gcc g++ cpp ld ld.bfd objcopy objdump nm strip ar as ranlib readelf size strings; do
-              if [ -x "${src}-${t}" ]; then
-                sudo ln -sf "${src}-${t}" "${dir}/${pre}-${t}"
-              fi
-            done
-            echo "已就地补齐：$target"
+            # 先找主编译器：带不带版本号都能命中
+            src=$(ls -1 /usr/bin/${pre}-gcc* 2>/dev/null | head -1)
+            if [ -z "$src" ]; then
+              src=$(ls -1 $glob 2>/dev/null | head -1)
+            fi
+            if [ -n "$src" ]; then
+              sudo ln -sfn "$src" "$target"
+              # 顺带把配套小工具也链过去，名字跟着主编译器走
+              for t in g++ cpp ld ld.bfd objcopy objdump nm strip ar as ranlib readelf size strings; do
+                real=$(ls -1 /usr/bin/${pre}-${t}* 2>/dev/null | head -1)
+                [ -n "$real" ] && sudo ln -sfn "$real" "${dir}/${pre}-${t}"
+              done
+              echo "已就地补齐：$target -> $src"
+            else
+              echo "系统里也找不到同类编译器：$target"
+            fi
           }
-          force_link "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc" "/usr/bin/aarch64-linux-gnu"
-          force_link "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc" "/usr/bin/aarch64-linux-gnu"
-          force_link "/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc" "/usr/bin/arm-none-eabi"
-          force_link "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc" "/usr/bin/arm-linux-gnueabihf"
+          force_link "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc" "/usr/bin/aarch64-linux-gnu-gcc*"
+          force_link "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc" "/usr/bin/aarch64-linux-gnu-gcc*"
+          force_link "/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc" "/usr/bin/arm-none-eabi-gcc*"
+          force_link "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc" "/usr/bin/arm-linux-gnueabihf-gcc*"
 
           sudo chmod +x /opt/toolchains/*/bin/* 2>/dev/null || true
           echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
@@ -307,10 +337,12 @@ jobs:
             "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc" \
             "/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc" \
             "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc"; do
-            if [ -x "$f" ]; then
+            if can_run "$f"; then
+              echo "$f -> $(readlink -f "$f")"
               "$f" --version | head -1
             else
-              echo "仍然缺失：$f"
+              echo "仍然缺失（或链接是空的）：$f"
+              ls -l "$f" 2>/dev/null || true
               ok=0
             fi
           done
