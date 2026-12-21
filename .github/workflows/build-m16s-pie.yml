@@ -1,16 +1,27 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 14 版
+# M16S 安卓 9 云编译流程 · 第 15 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 14 版是「一次性收口」版，三件事：
-#   1. 查清根因：镜像站的工具链目录里根本没有 32 位 ARM 那个包，
-#      所以第四套之前永远 404、只能靠系统包，而系统里也没装到同名编译器。
-#      现改用国内镜像上同版本同名的真包（官方安装文档指定的那个文件）。
-#   2. 把「补齐老编译器 + 四个位置验货」挪到「拉源码」之前：
-#      以后这类缺件几分钟内就失败，不会再先耗掉拉源码的时间。
-#   3. 新增「编译前总预检」：把后面 50% 能静态查到的依赖
-#      （打包配置、打包工具、设备树打包所需、分词工具源码包、引导文件、
-#       基础命令、四个编译器、空间）一次性全验完，不过就停在编译之前。
+# 第 15 版只修第四套（打包设备树用的 32 位 ARM 编译器）：
+#   第 14 版用的中科院镜像两个地址在编译机上都是 404，
+#   系统里也确实没有 /usr/bin/arm-linux-gnueabihf-gcc，所以验货挡住了。
+#   现实测出三个不同域名的镜像都有同版本同名的真包
+#   （北外 / 南大 / 清华，103381028 字节，tar 能列、里面就有
+#    bin/arm-linux-gnueabihf-gcc），解压出来的目录名正好等于源码
+#   写死的目录名，解压即用、不需要软链；本地实测该 gcc 6.3.1 可直接
+#   运行、无缺失动态库。
+#   注意：这类镜像会限流，同一域名连续请求第二次可能变 403/网页，
+#   所以三个域名分散排开，fetch_verified 会逐个试且只认真压缩包。
+#   实测不达的候选：中科院 403、USTC 403、上海交大 404、阿里云 403、
+#   华为云 403、Arm 官网 403、releases.linaro.org 老域名返回网页。
+#
+# 另外在第 2 步显式补装并当场打印系统里的 32 位 ARM 编译器，
+# 万一清华在编译机上也不通，还能靠 apt 这一层顶上（并打印诊断信息）。
+#
+# 第 14 版的三件事保持不变：
+#   1. 四个写死位置编译前逐个验货并就地补齐
+#   2. 「补齐老编译器 + 验货」已前置到拉源码之前（缺件几分钟内就失败）
+#   3. 「编译前总预检」把后面 50% 能静态查到的依赖一次性全验完
 #
 # 已静态核实过、会随拉源码一起就位的后续依赖：
 #   - make otapackage 确实产出 out/target/product/<目标>/update.img
@@ -135,7 +146,14 @@ jobs:
           # 打开编译缓存，上限设小一点，别把缓存格子撑爆
           ccache -M 8G
           ccache -s
-          # 第 13 版：打印系统里实际装到的交叉编译器，后面兜底按实际名字找
+          # 第 15 版：32 位 ARM 编译器单独再装一次并当场验，
+          # 它是第四套写死位置的最后一层兜底，不能只靠主名单
+          if ! ls /usr/bin/arm-linux-gnueabihf-gcc* >/dev/null 2>&1; then
+            echo "主名单没装上 32 位 ARM 编译器，单独补一次"
+            sudo apt-get install -y --no-install-recommends \
+              gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf || true
+          fi
+          # 打印系统里实际装到的交叉编译器，后面兜底按实际名字找
           echo "===== 系统里实际装到的交叉编译器 ====="
           ls -l /usr/bin/aarch64-linux-gnu-gcc* \
                 /usr/bin/arm-linux-gnueabihf-gcc* \
@@ -162,7 +180,7 @@ jobs:
             for u in "$@"; do
               echo "尝试：$u"
               rm -f /tmp/tc.pkg
-              curl -fL --retry 2 --connect-timeout 20 -o /tmp/tc.pkg "$u" || continue
+              curl -fL --retry 1 --connect-timeout 20 --max-time 300 -o /tmp/tc.pkg "$u" || continue
               echo "  下到 $(stat -c%s /tmp/tc.pkg 2>/dev/null || echo 0) 字节"
               # 关键校验：能不能列出压缩包里的文件；网页会在这里失败
               if tar -tf /tmp/tc.pkg >/dev/null 2>&1; then
@@ -247,6 +265,9 @@ jobs:
           T32ARM=/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin
           if [ ! -x "$T32ARM/arm-linux-gnueabihf-gcc" ]; then
             if fetch_verified \
+              "https://mirrors.bfsu.edu.cn/armbian-releases/_toolchain/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
+              "https://mirrors.nju.edu.cn/armbian-releases/_toolchain/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
+              "https://mirrors.tuna.tsinghua.edu.cn/armbian-releases/_toolchain/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
               "https://mirror.iscas.ac.cn/armbian-releases/_toolchain/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
               "https://mirror.iscas.ac.cn/armbian-releases/_toolchain/gcc-linaro-7.3.1-2018.05-x86_64_arm-linux-gnueabihf.tar.xz" \
               "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/arm-linux-gnueabihf/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
@@ -323,6 +344,8 @@ jobs:
           force_link "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc" "/usr/bin/arm-linux-gnueabihf-gcc*"
 
           sudo chmod +x /opt/toolchains/*/bin/* 2>/dev/null || true
+          echo "===== /opt/toolchains 下实际解压到的目录 ====="
+          ls -1 /opt/toolchains/ || true
           echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
           echo "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin" >> "$GITHUB_PATH"
           echo "$T32" >> "$GITHUB_PATH"
