@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  M16S 板子配置「挂载开关」（第 1 版，备用件）
+
+  术语：
+    manifest = 清单，repo（按清单批量拉源码的小工具）靠它决定拉哪些仓库、放到哪
+    local_manifests = 附加清单目录，repo init 时会自动读，不影响主清单
+    remote = 源码来源地址；revision = 版本线（分支或标记）
+
+  重要：这份文件现在只是「备用」。
+  只要它还没被启用，device/m16s 与 kernel_dts 就不会进编译用的临时源码树，
+  第 14 轮流程跑的仍是样板目标，两边互不干扰。
+
+  启用时机：等第 14 轮链路跑通、且设备侧只读结果核对完之后，
+  由我们明确决定再把这个 project 打开（去掉下面注释）。
+  启用后，我们这个公开仓库会被当作一个普通源码仓库挂到 device/m16s 下，
+  仓库里的清单、流程文件只是多放了一份，不会参与编译产品。
+-->
+<manifest>
+  <!--
+  <remote name="self" fetch="https://github.com/ruoshui66697/" />
+  <project name="16s" path="device/m16s" remote="self" revision="main" />
+  -->
+
+  <!--
+  设备树文件（DTS = 描述硬件接线的文本文件）需要放进内核目录。
+  等启用时再按实际树里内核 dts 目录的路径挂，当前不写死，避免路径对不上。
+  -->
+</manifest>
