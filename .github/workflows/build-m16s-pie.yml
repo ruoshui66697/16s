@@ -1,0 +1,197 @@
+# ============================================================
+# M16S 安卓 9 云编译流程 · 第 1 版
+# 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
+#
+# 这份文件干什么（按顺序）：
+#   1. 你在网页上点一下「运行工作流」，它才开始跑（不会自动触发）
+#   2. 按清单去上游拉源码（只拉到临时环境，不进我们的仓库）
+#   3. 编译
+#   4. 把成品放到「草稿发行版」，只有你自己能下载
+#
+# 几条死规矩（改动时别破）：
+#   - 不写自动触发（没有 push / 定时之类的东西）
+#   - 不点「发布」，草稿永远停在草稿
+#   - 不动启动层，不覆盖密钥
+#   - 我们仓库里只有清单，没有别人的源码
+# ============================================================
+
+# name：这个流程在网页上显示的名字
+name: M16S 安卓9 手动编译
+
+# on：什么时候跑。这里只写 workflow_dispatch（手动按钮），没有任何自动触发
+on:
+  workflow_dispatch:
+    # inputs：点「运行工作流」时网页上让你填的空
+    inputs:
+      lunch_target:
+        description: '编译目标（先沿用现成的，后面换成我们自己的板子）'
+        required: true
+        default: 'kvim2-userdebug'
+      draft_tag:
+        description: '草稿发行版的标记名（只是个名字，不会真的生成版本标记）'
+        required: true
+        default: 'm16s-pie-draft'
+
+# permissions：给网站自带的临时通行证开权限
+# contents: write = 能往仓库里写东西（创建草稿发行版需要）
+# 注意：不开别的权限，遵循最小够用
+permissions:
+  contents: write
+
+# env：整份文件都能用的变量
+env:
+  # 工作目录放在临时盘上，尽量多腾空间（根目录默认空间太小）
+  WORK: /mnt/work
+  # ccache = 编译缓存，重复跑时能接着上次的进度，省时间
+  CCACHE_DIR: /mnt/work/.ccache
+  # 我们自己的仓库地址（只是清单来源，里面没有别人的源码）
+  MANIFEST_URL: https://github.com/ruoshui66697/16s.git
+  MANIFEST_BRANCH: main
+
+# jobs：要跑的活儿。这里只用一个任务，避免中间传大文件
+jobs:
+  build:
+    # runs-on：用网站免费提供的标准机器（公开仓库 + 标准机器 = 不计量免费）
+    # 不要换成大机器（那个对公开仓库也收费）
+    runs-on: ubuntu-22.04
+    # timeout-minutes：单个任务最多 6 小时（网站硬上限）
+    timeout-minutes: 360
+
+    # steps：一步一步要做的事
+    steps:
+      # ---- 第 1 步：腾空间 ----
+      - name: 清理预装软件、准备临时盘
+        run: |
+          echo "清理前的空间："
+          df -h
+          # 删掉网站预装、我们用不上的大块东西
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /usr/local/share/powershell \
+                      /usr/share/swift \
+                      /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/work
+          sudo chown -R runner:runner /mnt/work
+          echo "清理后的空间："
+          df -h
+
+      # ---- 第 2 步：装老编译环境 ----
+      # 这套源码比较老，需要老版本的运行环境；缺了会报错
+      - name: 安装编译所需环境
+        run: |
+          sudo apt-get update
+          # git-lfs：拉大文件用的（老安卓源码里有大文件走这个）
+          # python2：老编译脚本只认 2.7，用 3.x 会报错
+          # openjdk-8：老安卓编译用的 Java 8
+          sudo apt-get install -y --no-install-recommends \
+            git-lfs python2 python2-dev openjdk-8-jdk ccache \
+            bison g++-multilib git gperf libxml2-utils make zip \
+            flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
+            device-tree-compiler liblz4-tool libxml2-utils \
+            python-networkx exfat-fuse || true
+          # 让 python 这条命令指向 python2
+          sudo ln -sf /usr/bin/python2 /usr/bin/python || true
+          python --version || true
+          git lfs install
+          # repo = 谷歌出的「按清单批量拉源码」的小工具
+          mkdir -p "$HOME/bin"
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          # 拉源码时 git 会要个身份，随便填一个不影响
+          git config --global user.email "builder@local"
+          git config --global user.name "builder"
+          # 打开编译缓存，上限设小一点，别把缓存格子撑爆
+          ccache -M 8G
+          ccache -s
+
+      # ---- 第 3 步：恢复上次的编译缓存 ----
+      # actions/cache = 网站给的缓存格子，每仓库 10G，跟成品存储不共用
+      - name: 恢复编译缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/work/.ccache
+          key: m16s-ccache-${{ github.run_id }}
+          restore-keys: |
+            m16s-ccache-
+
+      # ---- 第 4 步：按清单拉源码 ----
+      # 关键：清单里写的下载地址是各上游原地址，
+      # 源码只落到临时盘，我们自己的仓库里始终只有那份清单文件
+      - name: 按清单拉取源码
+        run: |
+          cd "$WORK"
+          export PATH="$HOME/bin:$PATH"
+          # repo init：指定「清单在哪个仓库、哪个分支、哪个文件」
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
+          # repo sync：真正把上游源码拉下来；断了就重试，官方文档也建议重复跑
+          n=0
+          until repo sync -c --no-tags --no-clone-bundle -j4 --force-sync; do
+            n=$((n+1))
+            if [ "$n" -ge 5 ]; then echo "重试 5 次仍失败"; exit 1; fi
+            echo "第 $n 次中断，接着拉"
+          done
+          # 老源码里有大文件走 git-lfs，进这几个目录补拉一下
+          for d in vendor/amlogic/common device/khadas device/khadas/kvim2-kernel; do
+            if [ -d "$d" ]; then (cd "$d" && git lfs pull) || true; fi
+          done
+          echo "源码就位，占用："
+          du -sh "$WORK" || true
+          df -h
+
+      # ---- 第 5 步：编译 ----
+      - name: 编译安卓 9 固件
+        run: |
+          cd "$WORK"
+          export PATH="$HOME/bin:$PATH"
+          export USE_CCACHE=1
+          # source / lunch：进入这套源码的编译环境、选编译目标
+          source build/envsetup.sh
+          lunch "${{ inputs.lunch_target }}"
+          # otapackage = 编出完整线刷包（网站说的 update.img）
+          make -j"$(nproc)" otapackage
+          IMG="out/target/product/${TARGET_PRODUCT}/update.img"
+          test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
+          echo "成品大小（字节）："
+          stat -c%s "$IMG"
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          ccache -s
+
+      # ---- 第 6 步：成品放进草稿发行版 ----
+      # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
+      # 草稿：挂在「发行」位置，但只有有写权限的人（你）能看到和下载
+      - name: 成品放入草稿发行版（仅自己可下载）
+        env:
+          # GITHUB_TOKEN = 网站自动发的临时通行证，不用自己申请
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$WORK"
+          IMG="${{ env.IMG }}"
+          SIZE=$(stat -c%s "$IMG")
+          # 单个附件必须小于 2 GiB；超了就停，别硬传
+          if [ "$SIZE" -ge 2147483648 ]; then
+            echo "成品达到 2GiB 上限，需要拆分后再传"
+            exit 1
+          fi
+          TAG="${{ inputs.draft_tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "草稿已存在，覆盖同名附件"
+            gh release upload "$TAG" "$IMG" --clobber
+          else
+            echo "创建草稿（不会生成版本标记、不会对外可见）"
+            gh release create "$TAG" "$IMG" \
+              --draft \
+              --title "M16S 安卓9 自用草稿" \
+              --notes "手动编译产物，仅自用，不发布、不分发"
+          fi
+          echo "完成。草稿位置：仓库 → Releases → 带 Draft 标记的那一条"
+
+      # ---- 收尾：只留编译缓存，不留源码 ----
+      # 临时盘在任务结束时由网站销毁，这里只清掉占地方的东西
+      - name: 收尾
+        if: always()
+        run: |
+          ccache -s || true
+          df -h || true
