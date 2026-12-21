@@ -1,0 +1,12 @@
+# 挂载表（fstab）：告诉安卓开机时把哪些分区挂到哪
+# 基准：device/khadas/kvim2/fstab.ab.amlogic
+#
+# 注意「不动启动层」：下面只列系统自己要挂的分区，
+# bootloader / reserved / env / tee / 密钥类分区一概不写、不擦、不覆盖。
+# 只读摸底里 M16S 没有新版安卓的 by-name 路径，用的是 /dev/block/<名字>，
+# 所以这里沿用样板的 /dev/block/... 写法，待生效前按设备树 partitions 核对。
+
+/dev/block/data       /data      ext4   noatime,nosuid,nodev,nodelalloc,nomblk_io_submit,errors=panic   wait,check,formattable
+/dev/block/cache      /cache     ext4   noatime,nosuid,nodev,nodelalloc,nomblk_io_submit,errors=panic   wait,check,formattable
+/dev/block/loop       auto       loop   defaults                                                      voldmanaged=loop:auto
+/devices/*.sd/mmc_host/sd*  auto  auto  defaults  voldmanaged=sdcard1:auto,encryptable=userdata
