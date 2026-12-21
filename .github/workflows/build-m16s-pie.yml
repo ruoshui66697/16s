@@ -1,11 +1,12 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 9 版
+# M16S 安卓 9 云编译流程 · 第 10 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 9 版相对第 8 版只改一处：装环境那步再补一个旧终端库。
-#   第 8 版补的那个（libtinfo.so.5）已经生效；
-#   这次编译到 5% 撞上另一套更老的编译器，要的是 libncurses.so.5。
-#   两个是同一家子的库，补齐即可。
+# 第 10 版相对第 9 版只改一处：把第 8 版「换系统分词工具」那段换掉。
+#   第 8 版为了躲旧工具崩溃，换成了系统里较新的版本；
+#   但新版本生成的代码和这棵老树自带的头文件对不上，编到 50% 报错。
+#   这一版改成：用源码树自带的同版本源码，在这台机器上重新编一个。
+#   版本和老树匹配，又不会在新系统上崩。关语言环境那条保留。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -282,14 +283,25 @@ jobs:
           export USE_CCACHE=1
           # 第 8 版补 1：关掉语言环境，老分词工具在新系统上会因此崩溃
           export LC_ALL=C
-          # 第 8 版补 2：源码自带的旧分词工具太老，换成本机系统里新的
-          # 只在临时盘上换，不写我们的仓库
-          if [ -f prebuilts/misc/linux-x86/flex/flex-2.5.39 ]; then
-            cp prebuilts/misc/linux-x86/flex/flex-2.5.39 \
-               prebuilts/misc/linux-x86/flex/flex-2.5.39.orig
-            ln -sf /usr/bin/flex prebuilts/misc/linux-x86/flex/flex-2.5.39
-            echo "分词工具已换成系统版本："
-            prebuilts/misc/linux-x86/flex/flex-2.5.39 --version | head -1
+          # 第 10 版：分词工具（flex）= 把描述文件转成代码的小工具
+          # 不能用系统较新的版本：生成的代码和这棵老树自带的头文件对不上
+          # 也不能直接用自带的旧二进制：在这台新系统上会崩
+          # 正解：用源码树自带的同版本源码，在这台机器上重新编一个
+          FLEXDIR=prebuilts/misc/linux-x86/flex
+          if [ -f "$FLEXDIR/flex-2.5.39.tar.gz" ]; then
+            cd "$FLEXDIR"
+            rm -f flex-2.5.39
+            tar zxf flex-2.5.39.tar.gz
+            (cd flex-2.5.39 && ./configure && make -j"$(nproc)")
+            mv flex-2.5.39/flex ./flex
+            rm -rf flex-2.5.39
+            mv flex flex-2.5.39
+            chmod +x flex-2.5.39
+            cd "$WORK"
+            echo "分词工具已在本机重编："
+            "$FLEXDIR/flex-2.5.39" --version | head -1
+          else
+            echo "没找到自带源码包，保持原版 + 关语言环境试试"
           fi
           # source / lunch：进入这套源码的编译环境、选编译目标
           source build/envsetup.sh
