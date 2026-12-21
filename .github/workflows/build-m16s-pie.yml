@@ -1,27 +1,16 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 3 版
+# M16S 安卓 9 云编译流程 · 第 4 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 3 版相对第 2 版只加了一步：正式编译前，先补出样板板子
-# 打包链条要用的一个引导文件（是个链接，指向需要先编译出来的东西）。
-# 第 2 版就是卡在它上面报「missing and no known rule to make it」。
+# 第 4 版相对第 3 版只改第 2 步：
+#   把「g++-multilib」（32 位兼容编译包）从必装名单里拿出来，
+#   改成单独试着装、装不上只提示、不中断。
+#   原因：这台免费机器用的软件源对 32 位支持不全，
+#   一个包装不上会把整条安装命令全停掉（第 1 版也踩过这个坑）。
+#   我们编的是 64 位固件，这个包不是必需的；真缺了会在编译阶段报错再补。
 # 其余一行没动。
 #
-# 注意：这一步只在临时环境里补文件，不写我们的仓库、不刷设备、
-# 不碰 M16S 的启动层。后面换成 M16S 自己的板子配置时，
-# 这块要按「不动启动层」的规矩重新处理。
-#
-# 这份文件干什么（按顺序）：
-#   1. 你在网页上点一下「运行工作流」，它才开始跑（不会自动触发）
-#   2. 按清单去上游拉源码（只拉到临时环境，不进我们的仓库）
-#   3. 编译
-#   4. 把成品放到「草稿发行版」，只有你自己能下载
-#
-# 几条死规矩（改动时别破）：
-#   - 不写自动触发（没有 push / 定时之类的东西）
-#   - 不点「发布」，草稿永远停在草稿
-#   - 不动启动层，不覆盖密钥
-#   - 我们仓库里只有清单，没有别人的源码
+# 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
 # ============================================================
 
 # name：这个流程在网页上显示的名字
@@ -43,7 +32,6 @@ on:
 
 # permissions：给网站自带的临时通行证开权限
 # contents: write = 能往仓库里写东西（创建草稿发行版需要）
-# 注意：不开别的权限，遵循最小够用
 permissions:
   contents: write
 
@@ -87,27 +75,26 @@ jobs:
           df -h
 
       # ---- 第 2 步：装老编译环境 ----
-      # 这套源码比较老，需要老版本的运行环境；缺了会报错
       - name: 安装编译所需环境
         run: |
           sudo apt-get update
           # git-lfs：拉大文件用的（老安卓源码里有大文件走这个）
           # python2：老编译脚本只认 2.7，用 3.x 会报错
           # openjdk-8：老安卓编译用的 Java 8
+          # gcc-aarch64-linux-gnu：在 x86 机器上生成 64 位 ARM 程序的编译器
           #
-          # 第 2 版说明：去掉了两个在这版系统上找不到的老包名
-          #   python-networkx（老名字，这版系统里没有，编译用不上它）
-          #   exfat-fuse（这版系统已自带同类功能，不用单独装）
-          # 同时去掉行尾的跳过失败，万一还有找不到的包，会直接红字报出名字
-          #
-          # 第 3 版补：编译引导程序要用的 64 位交叉编译器
-          #   gcc-aarch64-linux-gnu = 在 x86 机器上生成 64 位 ARM 程序的编译器
+          # 必装名单：这台机器上都能装到，缺哪个会直接红字报名字
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
             gcc-aarch64-linux-gnu \
-            bison g++-multilib git gperf libxml2-utils make zip \
+            bison gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
             device-tree-compiler liblz4-tool
+          # 下面这包是老教程里列的 32 位兼容包，这台机器的源装不上；
+          # 单独试着装，装不上只提示、不挡路
+          if ! sudo apt-get install -y --no-install-recommends g++-multilib; then
+            echo "提示：32 位兼容包装不上，跳过（不影响 64 位编译）"
+          fi
           # 让 python 这条命令指向 python2
           sudo ln -sf /usr/bin/python2 /usr/bin/python
           python --version
@@ -158,12 +145,10 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
-      # ---- 第 5 步（第 3 版新增）：补出打包链条要的引导文件 ----
-      # 第 2 版报错：device/khadas/kvim2/bootloader.img 找不到
-      # 查过：那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
-      # 也就是「先编译引导程序」才会生成的文件。
-      # 官方编译说明里这一步是 ./mk kvim2，这里照做。
-      # 只在临时环境里生成，不写仓库、不刷设备。
+      # ---- 第 5 步：补出样板打包链条要的引导文件 ----
+      # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
+      # 也就是「先编译引导程序」才会生成的文件；官方说明里是 ./mk kvim2
+      # 只在临时环境里生成，不写仓库、不刷设备
       - name: 补出样板打包要用的引导文件
         run: |
           cd "$WORK/bootloader/uboot"
