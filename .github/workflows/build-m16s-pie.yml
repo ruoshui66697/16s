@@ -1,5 +1,5 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 15 版
+# M16S 安卓 9 云编译流程 · 第 16 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
 # 第 15 版只修第四套（打包设备树用的 32 位 ARM 编译器）：
@@ -29,6 +29,17 @@
 #   - platform.conf / aml_sdc_burn.ini / DDR 临时引导文件在 kvim2/upgrade/ 下
 #   - common_partition.xml / dtsi2xml.sh 在 device/khadas/common/ 下
 # 其余一行没动。
+#
+# ---- 第 16 版本次改动 ----
+#   编到 55% 时内核要把 zImage 封成 uImage，内核自带脚本
+#   scripts/mkuboot.sh 会找 mkimage（给 U-Boot 镜像加头部的小工具），
+#   找不到就报 "mkimage command not found"。它来自系统包 u-boot-tools，
+#   之前装环境名单里漏了，编译前总预检的命令清单也漏了。
+#   本版：第 2 步装 u-boot-tools（并留老包名兜底），
+#   第 7 步总预检把 mkimage 和其他主机工具一并硬验，缺就停在编译前。
+#   已核对内核源码：scripts/mkuboot.sh 只找 mkimage 这一个外部命令；
+#   其余打包用的 dtc / minigzip / mkbootimg / aml_image_v2_packer
+#   都在源码树或已装包里，前几版已验过。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
 # ============================================================
@@ -131,6 +142,16 @@ jobs:
               http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2ubuntu0.1_amd64.deb
             sudo dpkg -i /tmp/libncurses5.deb
           fi
+          # 第 16 版补：内核把 zImage 封成 uImage 要用 mkimage，
+          # 来自 u-boot-tools；ubuntu 22.04 上这个包名是 u-boot-tools，
+          # 老教程里的 uboot-mkimage 只作兜底尝试
+          if ! sudo apt-get install -y --no-install-recommends u-boot-tools; then
+            echo "u-boot-tools 没装上，试老包名"
+            sudo apt-get install -y --no-install-recommends uboot-mkimage || true
+          fi
+          echo "===== 镜像封装工具 ====="
+          command -v mkimage || true
+          mkimage -V 2>/dev/null | head -1 || true
           # 让 python 这条命令指向 python2
           sudo ln -sf /usr/bin/python2 /usr/bin/python
           python --version
@@ -449,10 +470,15 @@ jobs:
           need prebuilts/misc/linux-x86/flex/flex-2.5.39.tar.gz
           echo "===== 引导文件（上一页刚生成）====="
           need bootloader/uboot/build/u-boot.bin
-          echo "===== 基础命令 ====="
-          for x in python java ccache git repo dtc flex; do
+          echo "===== 基础命令（含第 16 版补的 mkimage）====="
+          for x in python java ccache git repo dtc flex bison gperf xmllint \
+                   mkimage zip unzip make gawk curl tar xz openssl perl; do
             if command -v "$x" >/dev/null 2>&1; then echo "OK   $x"; else echo "缺失命令 $x"; fail=1; fi
           done
+          echo "===== 关键工具版本 ====="
+          mkimage -V 2>/dev/null | head -1 || true
+          dtc --version 2>/dev/null | head -1 || true
+          flex --version 2>/dev/null | head -1 || true
           echo "===== 四个写死编译器再验一次 ====="
           for f in \
             "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc" \
