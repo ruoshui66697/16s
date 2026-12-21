@@ -1,12 +1,10 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 7 版
+# M16S 安卓 9 云编译流程 · 第 8 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 7 版相对第 6 版只改「补齐老编译器」那一步：再加第三套。
-#   引导程序主体已经编出来了，卡在内部一个 32 位小零件上，
-#   源码还写死了第三套编译器：gcc-arm-none-eabi-6-2017-q2-update。
-#   官方安装文档里本来就列了它，前几版只补了两套。
-#   这一套同样「先验货、再回退、最后用系统同类编译器顶上」。
+# 第 8 版相对第 7 版只改两处，都是正式编译刚启动时暴露的新环境坑：
+#   1. 装环境那步补一个旧终端库（老编译器启动要它）
+#   2. 编译那步关掉语言环境、并把源码自带的旧分词工具换成系统新的
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -92,6 +90,14 @@ jobs:
           # 单独试着装，装不上只提示、不挡路
           if ! sudo apt-get install -y --no-install-recommends g++-multilib; then
             echo "提示：32 位兼容包装不上，跳过（不影响 64 位编译）"
+          fi
+          # 第 8 版补：老编译器启动要的旧终端库（libtinfo.so.5）
+          # 单独装，装不上再从 Ubuntu 旧包兜底，不挡住必装名单
+          if ! sudo apt-get install -y --no-install-recommends libtinfo5; then
+            echo "源里没有 libtinfo5，从 Ubuntu 旧包兜底"
+            curl -fL --retry 2 --connect-timeout 20 -o /tmp/libtinfo5.deb \
+              http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb
+            sudo dpkg -i /tmp/libtinfo5.deb
           fi
           # 让 python 这条命令指向 python2
           sudo ln -sf /usr/bin/python2 /usr/bin/python
@@ -265,6 +271,17 @@ jobs:
           cd "$WORK"
           export PATH="$HOME/bin:$PATH"
           export USE_CCACHE=1
+          # 第 8 版补 1：关掉语言环境，老分词工具在新系统上会因此崩溃
+          export LC_ALL=C
+          # 第 8 版补 2：源码自带的旧分词工具太老，换成本机系统里新的
+          # 只在临时盘上换，不写我们的仓库
+          if [ -f prebuilts/misc/linux-x86/flex/flex-2.5.39 ]; then
+            cp prebuilts/misc/linux-x86/flex/flex-2.5.39 \
+               prebuilts/misc/linux-x86/flex/flex-2.5.39.orig
+            ln -sf /usr/bin/flex prebuilts/misc/linux-x86/flex/flex-2.5.39
+            echo "分词工具已换成系统版本："
+            prebuilts/misc/linux-x86/flex/flex-2.5.39 --version | head -1
+          fi
           # source / lunch：进入这套源码的编译环境、选编译目标
           source build/envsetup.sh
           lunch "${{ inputs.lunch_target }}"
