@@ -1,9 +1,15 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 2 版
+# M16S 安卓 9 云编译流程 · 第 3 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 2 版相对第 1 版只改了一处：装环境那一步去掉两个找不到的老包名，
-# 并让安装失败直接报出来，不再被悄悄跳过。其余一行没动。
+# 第 3 版相对第 2 版只加了一步：正式编译前，先补出样板板子
+# 打包链条要用的一个引导文件（是个链接，指向需要先编译出来的东西）。
+# 第 2 版就是卡在它上面报「missing and no known rule to make it」。
+# 其余一行没动。
+#
+# 注意：这一步只在临时环境里补文件，不写我们的仓库、不刷设备、
+# 不碰 M16S 的启动层。后面换成 M16S 自己的板子配置时，
+# 这块要按「不动启动层」的规矩重新处理。
 #
 # 这份文件干什么（按顺序）：
 #   1. 你在网页上点一下「运行工作流」，它才开始跑（不会自动触发）
@@ -93,8 +99,12 @@ jobs:
           #   python-networkx（老名字，这版系统里没有，编译用不上它）
           #   exfat-fuse（这版系统已自带同类功能，不用单独装）
           # 同时去掉行尾的跳过失败，万一还有找不到的包，会直接红字报出名字
+          #
+          # 第 3 版补：编译引导程序要用的 64 位交叉编译器
+          #   gcc-aarch64-linux-gnu = 在 x86 机器上生成 64 位 ARM 程序的编译器
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
+            gcc-aarch64-linux-gnu \
             bison g++-multilib git gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
             device-tree-compiler liblz4-tool
@@ -148,7 +158,23 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
-      # ---- 第 5 步：编译 ----
+      # ---- 第 5 步（第 3 版新增）：补出打包链条要的引导文件 ----
+      # 第 2 版报错：device/khadas/kvim2/bootloader.img 找不到
+      # 查过：那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
+      # 也就是「先编译引导程序」才会生成的文件。
+      # 官方编译说明里这一步是 ./mk kvim2，这里照做。
+      # 只在临时环境里生成，不写仓库、不刷设备。
+      - name: 补出样板打包要用的引导文件
+        run: |
+          cd "$WORK/bootloader/uboot"
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          ./mk kvim2
+          test -f build/u-boot.bin || { echo "引导文件没生成"; exit 1; }
+          echo "引导文件就位："
+          ls -l build/u-boot.bin
+          ls -l "$WORK/device/khadas/kvim2/bootloader.img"
+
+      # ---- 第 6 步：编译 ----
       - name: 编译安卓 9 固件
         run: |
           cd "$WORK"
@@ -166,7 +192,7 @@ jobs:
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ccache -s
 
-      # ---- 第 6 步：成品放进草稿发行版 ----
+      # ---- 第 7 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
       # 草稿：挂在「发行」位置，但只有有写权限的人（你）能看到和下载
       - name: 成品放入草稿发行版（仅自己可下载）
