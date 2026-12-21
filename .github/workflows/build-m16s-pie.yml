@@ -1,14 +1,22 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 13 版
+# M16S 安卓 9 云编译流程 · 第 14 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 13 版相对第 12 版只改「补齐老编译器」那步的兜底方式。
-#   第 12 版验货机制生效了，提前挡住了同一个错误（没白跑 50%），
-#   但兜底本身写错：假定系统编译器一定叫某个名字，实际没有就只建了空链接，
-#   于是打印「已就地补齐」却仍缺失。
-#   这一版：不再假定名字，用通配去找系统里实际装到的编译器；
-#   第二套再补一个更接近老内核的真包地址（同一镜像站已证明可达）；
-#   验货改成「顺着链接看真实文件」，不再被空链接骗过。
+# 第 14 版是「一次性收口」版，三件事：
+#   1. 查清根因：镜像站的工具链目录里根本没有 32 位 ARM 那个包，
+#      所以第四套之前永远 404、只能靠系统包，而系统里也没装到同名编译器。
+#      现改用国内镜像上同版本同名的真包（官方安装文档指定的那个文件）。
+#   2. 把「补齐老编译器 + 四个位置验货」挪到「拉源码」之前：
+#      以后这类缺件几分钟内就失败，不会再先耗掉拉源码的时间。
+#   3. 新增「编译前总预检」：把后面 50% 能静态查到的依赖
+#      （打包配置、打包工具、设备树打包所需、分词工具源码包、引导文件、
+#       基础命令、四个编译器、空间）一次性全验完，不过就停在编译之前。
+#
+# 已静态核实过、会随拉源码一起就位的后续依赖：
+#   - make otapackage 确实产出 out/target/product/<目标>/update.img
+#   - aml_image_v2_packer 在 vendor/amlogic/common/tools/aml_upgrade/ 下
+#   - platform.conf / aml_sdc_burn.ini / DDR 临时引导文件在 kvim2/upgrade/ 下
+#   - common_partition.xml / dtsi2xml.sh 在 device/khadas/common/ 下
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -133,48 +141,17 @@ jobs:
                 /usr/bin/arm-linux-gnueabihf-gcc* \
                 /usr/bin/arm-none-eabi-gcc* 2>/dev/null || true
 
-      # ---- 第 3 步：恢复上次的编译缓存 ----
-      # actions/cache = 网站给的缓存格子，每仓库 10G，跟成品存储不共用
-      - name: 恢复编译缓存
-        uses: actions/cache@v4
-        with:
-          path: /mnt/work/.ccache
-          key: m16s-ccache-${{ github.run_id }}
-          restore-keys: |
-            m16s-ccache-
-
-      # ---- 第 4 步：按清单拉源码 ----
-      # 关键：清单里写的下载地址是各上游原地址，
-      # 源码只落到临时盘，我们自己的仓库里始终只有那份清单文件
-      - name: 按清单拉取源码
-        run: |
-          cd "$WORK"
-          export PATH="$HOME/bin:$PATH"
-          # repo init：指定「清单在哪个仓库、哪个分支、哪个文件」
-          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
-          # repo sync：真正把上游源码拉下来；断了就重试，官方文档也建议重复跑
-          n=0
-          until repo sync -c --no-tags --no-clone-bundle -j4 --force-sync; do
-            n=$((n+1))
-            if [ "$n" -ge 5 ]; then echo "重试 5 次仍失败"; exit 1; fi
-            echo "第 $n 次中断，接着拉"
-          done
-          # 老源码里有大文件走 git-lfs，进这几个目录补拉一下
-          for d in vendor/amlogic/common device/khadas device/khadas/kvim2-kernel; do
-            if [ -d "$d" ]; then (cd "$d" && git lfs pull) || true; fi
-          done
-          echo "源码就位，占用："
-          du -sh "$WORK" || true
-          df -h
-
-      # ---- 第 5 步：补齐三套装老编译器 ----
-      # 这套源码把编译器位置写死在 /opt/toolchains 下，不读我们设的变量：
+      # ---- 第 3 步：补齐四套老编译器（含编译前验货）；已前置到拉源码之前 ----
+      # 这套源码把编译器位置写死在 /opt/toolchains 下，不读我们设的变量，
+      # 一共四个写死位置（已把管编译配置的源码包全扫过，没有第五处真调用）：
       #   编引导程序主体用：gcc-linaro-aarch64-none-elf-4.8-2013.11_linux
       #   编内核用：gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu
       #   编引导程序里的 32 位小零件用：gcc-arm-none-eabi-6-2017-q2-update
+      #   打包设备树用：gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf
       #
       # 关键点：老地址现在会给一个网页，不能只看「下载成功」四个字。
       # 每次下完都验一下：解压工具能不能列出里面的文件。能列出才是真包。
+      # 最后不看下载结果，直接逐个查四个位置、就地补齐、编译前验版本。
       - name: 补齐老编译器
         run: |
           sudo mkdir -p /opt/toolchains
@@ -270,10 +247,17 @@ jobs:
           T32ARM=/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin
           if [ ! -x "$T32ARM/arm-linux-gnueabihf-gcc" ]; then
             if fetch_verified \
+              "https://mirror.iscas.ac.cn/armbian-releases/_toolchain/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
+              "https://mirror.iscas.ac.cn/armbian-releases/_toolchain/gcc-linaro-7.3.1-2018.05-x86_64_arm-linux-gnueabihf.tar.xz" \
               "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/arm-linux-gnueabihf/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
               "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
               "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz"; then
               sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+              # 备用版本解压出来的目录名不同，软链统一成源码写死的那个名字
+              if [ -d /opt/toolchains/gcc-linaro-7.3.1-2018.05-x86_64_arm-linux-gnueabihf ]; then
+                sudo ln -sfn /opt/toolchains/gcc-linaro-7.3.1-2018.05-x86_64_arm-linux-gnueabihf \
+                  /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf
+              fi
             else
               echo "第四套没下到，用系统同类编译器顶上"
               sudo mkdir -p "$T32ARM"
@@ -301,7 +285,22 @@ jobs:
             dir=$(dirname "$target")
             pre=$(basename "$target"); pre=${pre%-gcc}
             sudo mkdir -p "$dir"
-            # 先找主编译器：带不带版本号都能命中
+            # 第 14 版优先项：先看 /opt/toolchains 下已经解压好的同架构真包，
+            # 目录名带版本号也不怕，直接把整个目录软链成写死名字
+            local pkg
+            for pkg in /opt/toolchains/*${pre}*/bin/${pre}-gcc; do
+              if [ -x "$(readlink -f "$pkg" 2>/dev/null)" ]; then
+                local pkgdir want
+                pkgdir=$(dirname "$(dirname "$pkg")")
+                want=$(dirname "$dir")
+                if [ "$pkgdir" != "$want" ]; then
+                  sudo ln -sfn "$pkgdir" "$want"
+                  echo "已把下载的真包目录统一到写死名字：$want"
+                fi
+                return 0
+              fi
+            done
+            # 再找系统里装到的编译器：带不带版本号都能命中
             src=$(ls -1 /usr/bin/${pre}-gcc* 2>/dev/null | head -1)
             if [ -z "$src" ]; then
               src=$(ls -1 $glob 2>/dev/null | head -1)
@@ -352,6 +351,40 @@ jobs:
           fi
           rm -f /tmp/tc.pkg
 
+      # ---- 第 4 步：恢复上次的编译缓存 ----
+      # actions/cache = 网站给的缓存格子，每仓库 10G，跟成品存储不共用
+      - name: 恢复编译缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/work/.ccache
+          key: m16s-ccache-${{ github.run_id }}
+          restore-keys: |
+            m16s-ccache-
+
+      # ---- 第 5 步：按清单拉源码 ----
+      # 关键：清单里写的下载地址是各上游原地址，
+      # 源码只落到临时盘，我们自己的仓库里始终只有那份清单文件
+      - name: 按清单拉取源码
+        run: |
+          cd "$WORK"
+          export PATH="$HOME/bin:$PATH"
+          # repo init：指定「清单在哪个仓库、哪个分支、哪个文件」
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
+          # repo sync：真正把上游源码拉下来；断了就重试，官方文档也建议重复跑
+          n=0
+          until repo sync -c --no-tags --no-clone-bundle -j4 --force-sync; do
+            n=$((n+1))
+            if [ "$n" -ge 5 ]; then echo "重试 5 次仍失败"; exit 1; fi
+            echo "第 $n 次中断，接着拉"
+          done
+          # 老源码里有大文件走 git-lfs，进这几个目录补拉一下
+          for d in vendor/amlogic/common device/khadas device/khadas/kvim2-kernel; do
+            if [ -d "$d" ]; then (cd "$d" && git lfs pull) || true; fi
+          done
+          echo "源码就位，占用："
+          du -sh "$WORK" || true
+          df -h
+
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
       # 也就是「先编译引导程序」才会生成的文件；官方说明里是 ./mk kvim2
@@ -366,7 +399,55 @@ jobs:
           ls -l build/u-boot.bin
           ls -l "$WORK/device/khadas/kvim2/bootloader.img"
 
-      # ---- 第 7 步：编译 ----
+      # ---- 第 7 步：编译前一次性总预检（第 14 版新增）----
+      # 把后面 50% 能静态查到的前置依赖全部在这里验完，
+      # 缺任何一个当场停，不再让错误拖到编译中途。
+      - name: 编译前总预检
+        run: |
+          cd "$WORK"
+          fail=0
+          need() {
+            if [ -e "$1" ]; then echo "OK   $1"
+            else echo "缺失 $1"; fail=1; fi
+          }
+          echo "===== 打包配置文件 ====="
+          need device/khadas/common/common_partition.xml
+          need device/khadas/common/dtsi2xml.sh
+          need device/khadas/kvim2/upgrade/platform.conf
+          need device/khadas/kvim2/upgrade/aml_sdc_burn.ini
+          need device/khadas/kvim2/upgrade/u-boot.bin.usb.bl2
+          need device/khadas/kvim2/upgrade/u-boot.bin.usb.tpl
+          echo "===== 打包工具 ====="
+          need vendor/amlogic/common/tools/aml_upgrade/aml_image_v2_packer
+          echo "===== 设备树打包所需 ====="
+          need common/arch/arm/boot/dts/amlogic/kvim2.dts
+          need common/arch/arm/boot/dts/amlogic/partition_mbox_normal_P_32.dtsi
+          echo "===== 分词工具源码包（第 10 版要重编它）====="
+          need prebuilts/misc/linux-x86/flex/flex-2.5.39.tar.gz
+          echo "===== 引导文件（上一页刚生成）====="
+          need bootloader/uboot/build/u-boot.bin
+          echo "===== 基础命令 ====="
+          for x in python java ccache git repo dtc flex; do
+            if command -v "$x" >/dev/null 2>&1; then echo "OK   $x"; else echo "缺失命令 $x"; fail=1; fi
+          done
+          echo "===== 四个写死编译器再验一次 ====="
+          for f in \
+            "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc" \
+            "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc" \
+            "/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc" \
+            "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc"; do
+            if [ -x "$(readlink -f "$f" 2>/dev/null)" ]; then echo "OK   $f"
+            else echo "缺失编译器 $f"; fail=1; fi
+          done
+          echo "===== 空间 ====="
+          df -h
+          if [ "$fail" != 0 ]; then
+            echo "总预检没过，停在编译之前（没有白跑几小时）"
+            exit 1
+          fi
+          echo "总预检全部通过，开始编译"
+
+      # ---- 第 8 步：编译 ----
       - name: 编译安卓 9 固件
         run: |
           cd "$WORK"
@@ -406,7 +487,7 @@ jobs:
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ccache -s
 
-      # ---- 第 8 步：成品放进草稿发行版 ----
+      # ---- 第 9 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
       # 草稿：挂在「发行」位置，但只有有写权限的人（你）能看到和下载
       - name: 成品放入草稿发行版（仅自己可下载）
