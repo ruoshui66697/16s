@@ -1,13 +1,10 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 4 版
+# M16S 安卓 9 云编译流程 · 第 5 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 4 版相对第 3 版只改第 2 步：
-#   把「g++-multilib」（32 位兼容编译包）从必装名单里拿出来，
-#   改成单独试着装、装不上只提示、不中断。
-#   原因：这台免费机器用的软件源对 32 位支持不全，
-#   一个包装不上会把整条安装命令全停掉（第 1 版也踩过这个坑）。
-#   我们编的是 64 位固件，这个包不是必需的；真缺了会在编译阶段报错再补。
+# 第 5 版相对第 4 版只加了一步：把这套老源码写死要用的两套「老编译器」
+# 放到它指定的目录里（/opt/toolchains）。第 4 版就是卡在找不到它们。
+# 同时把这两个目录加进命令搜索路径，顺带消掉日志开头那个找不到编译器的提示。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -81,9 +78,7 @@ jobs:
           # git-lfs：拉大文件用的（老安卓源码里有大文件走这个）
           # python2：老编译脚本只认 2.7，用 3.x 会报错
           # openjdk-8：老安卓编译用的 Java 8
-          # gcc-aarch64-linux-gnu：在 x86 机器上生成 64 位 ARM 程序的编译器
-          #
-          # 必装名单：这台机器上都能装到，缺哪个会直接红字报名字
+          # gcc-aarch64-linux-gnu：系统自带的新版 64 位 ARM 编译器，下面当备用
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
             gcc-aarch64-linux-gnu \
@@ -145,7 +140,73 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
-      # ---- 第 5 步：补出样板打包链条要的引导文件 ----
+      # ---- 第 5 步（第 5 版新增）：补齐两套装老编译器 ----
+      # 这套源码把编译器位置写死在 /opt/toolchains 下，不读我们设的变量：
+      #   编引导程序用：gcc-linaro-aarch64-none-elf-4.8-2013.11_linux
+      #   编内核用：gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu
+      # 官方安装文档就是下载这两个包解压到 /opt/toolchains。
+      # 这里多备几个下载地址，哪个通用哪个；全不通时用系统的新编译器先顶上。
+      - name: 补齐老编译器
+        run: |
+          sudo mkdir -p /opt/toolchains
+          cd /opt/toolchains
+
+          # 下载函数：依次试多个地址，成了就返回
+          fetch() {
+            for u in "$@"; do
+              echo "尝试：$u"
+              if curl -fL --retry 2 --connect-timeout 20 -o /tmp/tc.pkg "$u"; then
+                echo "下载成功：$u"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          # 第一套：编引导程序用的 4.8 老编译器
+          if [ ! -x /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc ]; then
+            if fetch \
+              "https://releases.linaro.org/archive/13.11/components/toolchain/binaries/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.bz2" \
+              "https://releases.linaro.org/archive/13.11/components/toolchain/binaries/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz" \
+              "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz"; then
+              # tar 会自动认出压缩格式，不用管后缀
+              sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+            else
+              echo "第一套没下到，用系统编译器临时顶上（版本较新，编不过会再报出来）"
+              sudo mkdir -p /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin
+              sudo ln -sf /usr/bin/aarch64-linux-gnu-gcc \
+                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc
+              sudo ln -sf /usr/bin/aarch64-linux-gnu-ld \
+                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-ld
+              sudo ln -sf /usr/bin/aarch64-linux-gnu-objcopy \
+                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-objcopy
+            fi
+          fi
+
+          # 第二套：编内核用的 6.3.1 编译器
+          if [ ! -x /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc ]; then
+            if fetch \
+              "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/aarch64-linux-gnu/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz"; then
+              sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+            else
+              echo "第二套没下到，用系统编译器临时顶上"
+              sudo mkdir -p /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin
+              for t in gcc ld objcopy nm strip ar as; do
+                sudo ln -sf "/usr/bin/aarch64-linux-gnu-$t" \
+                  "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-$t" || true
+              done
+            fi
+          fi
+
+          # 给可执行文件补执行权限，并把两个目录加进命令搜索路径
+          sudo chmod +x /opt/toolchains/*/bin/* 2>/dev/null || true
+          echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
+          echo "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin" >> "$GITHUB_PATH"
+          echo "两套装好了："
+          /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc --version | head -1
+          /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --version | head -1
+
+      # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
       # 也就是「先编译引导程序」才会生成的文件；官方说明里是 ./mk kvim2
       # 只在临时环境里生成，不写仓库、不刷设备
@@ -159,7 +220,7 @@ jobs:
           ls -l build/u-boot.bin
           ls -l "$WORK/device/khadas/kvim2/bootloader.img"
 
-      # ---- 第 6 步：编译 ----
+      # ---- 第 7 步：编译 ----
       - name: 编译安卓 9 固件
         run: |
           cd "$WORK"
@@ -177,7 +238,7 @@ jobs:
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ccache -s
 
-      # ---- 第 7 步：成品放进草稿发行版 ----
+      # ---- 第 8 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
       # 草稿：挂在「发行」位置，但只有有写权限的人（你）能看到和下载
       - name: 成品放入草稿发行版（仅自己可下载）
