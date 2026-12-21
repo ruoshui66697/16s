@@ -1,1 +1,82 @@
+// ============================================================
+// M16S（天猫魔盒 3Pro）设备树骨架 · 第 1 版
+//
+// 术语：DTS = 描述硬件接线的文本文件，编译后变成 dtb，
+//       原厂 U-Boot 按 amlogic-dt-id 选一份 dtb 交给内核。
+//
+// 严格界限（前面已定）：
+//   1. 这是按 4.9 那套格式「自己写」的骨架，不是把从设备 ADB 读出来的
+//      原厂 3.14 设备树直接搬过来；反编译产物会丢注释和引用，不能直接用。
+//   2. 只读结果只当「接线清单」用，用来核对下面每一项的值。
+//   3. 不复制任何原厂受限文件内容进公开仓库。
+//
+// 已知真实值（来自设备侧只读 + mainline 内核的 M16S 设备树）：
+//   平台 gxm，S912-H，八核 A53，Mali-T820MP3
+//   2G DDR3，16G eMMC
+//   amlogic-dt-id = gxm_q201_2g（与 q201_v1 / Q201 参考设计同族）
+//   100M 以太网：RMII + 内部 PHY
+//   无线：Marvell SD8897（SDIO，vendor 0x02df）
+//   红外：rc-magicbox；电源键 GPIOAO_2；sdio_pwrseq 复位 GPIO
+// ============================================================
+
+/dts-v1/;
+
+// 下面两个引用的「实际文件名」待生效前按源码树里
+// common/arch/arm/boot/dts/amlogic/ 目录下的真文件核对后替换，
+// 现在不写死，避免路径对不上导致编译时找不到文件。
+// #include "meson-gxm.dtsi"
+// #include "partition_mbox_normal_P_32.dtsi"
+
+/ {
+	model = "Tmall MagicBox 3Pro (M16S)";
+	compatible = "amlogic,gxm";
+
+	// 原厂 U-Boot 的 multi-dtb 按这个 ID 选 dtb，对不上会「烧录成功但不开机」
+	amlogic-dt-id = "gxm_q201_2g";
+
+	memory@00000000 {
+		device_type = "memory";
+		// 2G DDR3；起止地址按只读结果里的 memory 节点核对后填
+		reg = <0x0 0x0 0x0 0x80000000>;
+	};
+
+	// 100M 以太网：RMII + 内部 PHY（VIM2 是千兆，这里不能沿用）
+	ethernet@0xc9410000 {
+		compatible = "amlogic, gxm-ethernet";
+		phy-mode = "rmii";
+		phy-handle = <&internal_phy>;
+		// 其余寄存器、中断、时钟按设备树接线清单核对
+	};
+
+	// SDIO 供电与复位：Marvell SD8897 上电时序靠 sdio_pwrseq
+	sdio_pwrseq: sdio-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		// 复位 GPIO 的确切值从只读 dump 的 sdio / sd8x-rfkill / wifi 节点取
+		// reset-gpios = <&gpio ...>;
+	};
+
+	// 无线：内核原生 mwifiex 支持 SD8897 的 SDIO 接口
+	// 固件名只记录引用，不放进公开仓库
+	wifi {
+		compatible = "marvell,sd8897";
+		firmware-name = "sd8897_uapsta.bin";
+		combo-firmware-name = "sdio8897_sdio_combo.bin";
+		sdio-vendor = <0x02df>;
+	};
+
+	// 红外遥控
+	meson-remote {
+		compatible = "amlogic, meson-remote";
+		rc-map-name = "rc-magicbox";
+	};
+
+	// 电源键：GPIOAO_2
+	gpio_keypad {
+		compatible = "amlogic, gpio_keypad";
+		// key gpio 的具体编码按只读结果核对
+	};
+
+	// 蓝牙语音遥控走 UHID 注入，不在设备树里描述，
+	// 由键布局文件（.kl）和输入配置处理，见 device/m16s/remote/
+};
 
