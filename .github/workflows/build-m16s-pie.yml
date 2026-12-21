@@ -1,10 +1,12 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 5 版
+# M16S 安卓 9 云编译流程 · 第 6 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 5 版相对第 4 版只加了一步：把这套老源码写死要用的两套「老编译器」
-# 放到它指定的目录里（/opt/toolchains）。第 4 版就是卡在找不到它们。
-# 同时把这两个目录加进命令搜索路径，顺带消掉日志开头那个找不到编译器的提示。
+# 第 6 版相对第 5 版只改「补齐老编译器」那一步：
+#   老下载地址已经不给真压缩包了，会跳到一个官网网页；
+#   curl 只看网页状态是 200 就当下载成功，结果把网页拿去解压，报错退出。
+#   这一版改成：下完先用解压工具验一下是不是真压缩包，不是就换下一个地址；
+#   全都不行就用系统里已有的编译器顶上，不卡死。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -81,7 +83,7 @@ jobs:
           # gcc-aarch64-linux-gnu：系统自带的新版 64 位 ARM 编译器，下面当备用
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
-            gcc-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             bison gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
             device-tree-compiler liblz4-tool
@@ -140,60 +142,67 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
-      # ---- 第 5 步（第 5 版新增）：补齐两套装老编译器 ----
+      # ---- 第 5 步：补齐两套装老编译器 ----
       # 这套源码把编译器位置写死在 /opt/toolchains 下，不读我们设的变量：
       #   编引导程序用：gcc-linaro-aarch64-none-elf-4.8-2013.11_linux
       #   编内核用：gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu
-      # 官方安装文档就是下载这两个包解压到 /opt/toolchains。
-      # 这里多备几个下载地址，哪个通用哪个；全不通时用系统的新编译器先顶上。
+      #
+      # 第 6 版关键点：老地址现在会给一个网页，不能只看「下载成功」四个字。
+      # 每次下完都验一下：解压工具能不能列出里面的文件。能列出才是真包。
       - name: 补齐老编译器
         run: |
           sudo mkdir -p /opt/toolchains
-          cd /opt/toolchains
 
-          # 下载函数：依次试多个地址，成了就返回
-          fetch() {
+          # 下载并验证：依次试多个地址，只有真压缩包才算成功
+          # $1 = 成功后的目标文件名（/tmp/tc.pkg），后面跟若干下载地址
+          fetch_verified() {
             for u in "$@"; do
               echo "尝试：$u"
-              if curl -fL --retry 2 --connect-timeout 20 -o /tmp/tc.pkg "$u"; then
-                echo "下载成功：$u"
+              rm -f /tmp/tc.pkg
+              curl -fL --retry 2 --connect-timeout 20 -o /tmp/tc.pkg "$u" || continue
+              echo "  下到 $(stat -c%s /tmp/tc.pkg 2>/dev/null || echo 0) 字节"
+              # 关键校验：能不能列出压缩包里的文件；网页会在这里失败
+              if tar -tf /tmp/tc.pkg >/dev/null 2>&1; then
+                echo "  是真压缩包，采用"
                 return 0
               fi
+              echo "  不是压缩包（多半是官网网页），换下一个地址"
             done
             return 1
           }
 
           # 第一套：编引导程序用的 4.8 老编译器
           if [ ! -x /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc ]; then
-            if fetch \
-              "https://releases.linaro.org/archive/13.11/components/toolchain/binaries/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.bz2" \
+            if fetch_verified \
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz" \
+              "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz" \
               "https://releases.linaro.org/archive/13.11/components/toolchain/binaries/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz" \
-              "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.xz"; then
-              # tar 会自动认出压缩格式，不用管后缀
+              "https://releases.linaro.org/archive/13.11/components/toolchain/binaries/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux.tar.bz2"; then
               sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
             else
               echo "第一套没下到，用系统编译器临时顶上（版本较新，编不过会再报出来）"
               sudo mkdir -p /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin
-              sudo ln -sf /usr/bin/aarch64-linux-gnu-gcc \
-                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc
-              sudo ln -sf /usr/bin/aarch64-linux-gnu-ld \
-                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-ld
-              sudo ln -sf /usr/bin/aarch64-linux-gnu-objcopy \
-                /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-objcopy
+              for t in gcc ld objcopy objdump nm strip ar as ranlib readelf size; do
+                [ -x "/usr/bin/aarch64-linux-gnu-$t" ] && \
+                  sudo ln -sf "/usr/bin/aarch64-linux-gnu-$t" \
+                    "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-$t"
+              done
             fi
           fi
 
           # 第二套：编内核用的 6.3.1 编译器
           if [ ! -x /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc ]; then
-            if fetch \
-              "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/aarch64-linux-gnu/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz"; then
+            if fetch_verified \
+              "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/aarch64-linux-gnu/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz" \
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu.tar.xz"; then
               sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
             else
               echo "第二套没下到，用系统编译器临时顶上"
               sudo mkdir -p /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin
-              for t in gcc ld objcopy nm strip ar as; do
-                sudo ln -sf "/usr/bin/aarch64-linux-gnu-$t" \
-                  "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-$t" || true
+              for t in gcc ld objcopy objdump nm strip ar as ranlib readelf size; do
+                [ -x "/usr/bin/aarch64-linux-gnu-$t" ] && \
+                  sudo ln -sf "/usr/bin/aarch64-linux-gnu-$t" \
+                    "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-$t"
               done
             fi
           fi
@@ -203,8 +212,9 @@ jobs:
           echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
           echo "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin" >> "$GITHUB_PATH"
           echo "两套装好了："
-          /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc --version | head -1
-          /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --version | head -1
+          /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc --version | head -1 || true
+          /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --version | head -1 || true
+          rm -f /tmp/tc.pkg
 
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
