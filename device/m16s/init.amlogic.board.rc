@@ -1,0 +1,20 @@
+# 开机脚本：开机时加载哪些内核模块、改哪些权限
+# 基准：device/khadas/kvim2/init.amlogic.board.rc
+#
+# 术语：insmod = 加载内核模块（.ko 文件）；chmod = 改文件权限
+# 这里只写盒子确实有的东西，不写前面板、风扇这类 M16S 没有的硬件。
+
+on early-init
+    loglevel 3
+    mount configfs configfs /sys/kernel/config
+
+on post-fs-data
+    insmod /vendor/lib/modules/cfg80211.ko
+    # Marvell SD8897 走内核原生 mwifiex 驱动，模块名待内核配置确认后补齐
+    # insmod /vendor/lib/modules/mwifiex.ko
+    # insmod /vendor/lib/modules/mwifiex_sdio.ko
+
+on boot
+    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor interactive
+    chmod 666 /dev/cec
+    chmod 666 /sys/class/rtc/rtc0/bootalarm
