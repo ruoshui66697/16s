@@ -1,12 +1,12 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 6 版
+# M16S 安卓 9 云编译流程 · 第 7 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 6 版相对第 5 版只改「补齐老编译器」那一步：
-#   老下载地址已经不给真压缩包了，会跳到一个官网网页；
-#   curl 只看网页状态是 200 就当下载成功，结果把网页拿去解压，报错退出。
-#   这一版改成：下完先用解压工具验一下是不是真压缩包，不是就换下一个地址；
-#   全都不行就用系统里已有的编译器顶上，不卡死。
+# 第 7 版相对第 6 版只改「补齐老编译器」那一步：再加第三套。
+#   引导程序主体已经编出来了，卡在内部一个 32 位小零件上，
+#   源码还写死了第三套编译器：gcc-arm-none-eabi-6-2017-q2-update。
+#   官方安装文档里本来就列了它，前几版只补了两套。
+#   这一套同样「先验货、再回退、最后用系统同类编译器顶上」。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -84,6 +84,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
             bison gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
             device-tree-compiler liblz4-tool
@@ -142,12 +143,13 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
-      # ---- 第 5 步：补齐两套装老编译器 ----
+      # ---- 第 5 步：补齐三套装老编译器 ----
       # 这套源码把编译器位置写死在 /opt/toolchains 下，不读我们设的变量：
-      #   编引导程序用：gcc-linaro-aarch64-none-elf-4.8-2013.11_linux
+      #   编引导程序主体用：gcc-linaro-aarch64-none-elf-4.8-2013.11_linux
       #   编内核用：gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu
+      #   编引导程序里的 32 位小零件用：gcc-arm-none-eabi-6-2017-q2-update
       #
-      # 第 6 版关键点：老地址现在会给一个网页，不能只看「下载成功」四个字。
+      # 关键点：老地址现在会给一个网页，不能只看「下载成功」四个字。
       # 每次下完都验一下：解压工具能不能列出里面的文件。能列出才是真包。
       - name: 补齐老编译器
         run: |
@@ -207,13 +209,40 @@ jobs:
             fi
           fi
 
-          # 给可执行文件补执行权限，并把两个目录加进命令搜索路径
+          # 第三套（第 7 版新增）：编引导程序内部 32 位小零件用的编译器
+          # 写死位置：/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-
+          # 先试官方包，不行就把第 2 步装好的系统同类编译器软链到写死位置
+          T32=/opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin
+          if [ ! -x "$T32/arm-none-eabi-gcc" ]; then
+            if fetch_verified \
+              "https://developer.arm.com/-/media/Files/downloads/gnu-rm/6-2017q2/gcc-arm-none-eabi-6-2017-q2-update-linux.tar.bz2" \
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-arm-none-eabi-6-2017-q2-update-linux.tar.bz2" \
+              "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-arm-none-eabi-6-2017-q2-update-linux.tar.bz2"; then
+              sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+              # 官方包解压出来的目录名带 -linux 后缀，统一成源码要的名字
+              if [ -d /opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update-linux ]; then
+                sudo mv /opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update-linux \
+                        /opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update
+              fi
+            else
+              echo "第三套没下到，用系统同类编译器顶上"
+              sudo mkdir -p "$T32"
+              for t in gcc cpp ld objcopy objdump nm strip ar as ranlib readelf size; do
+                [ -x "/usr/bin/arm-none-eabi-$t" ] && \
+                  sudo ln -sf "/usr/bin/arm-none-eabi-$t" "$T32/arm-none-eabi-$t"
+              done
+            fi
+          fi
+
+          # 给可执行文件补执行权限，并把三个目录加进命令搜索路径
           sudo chmod +x /opt/toolchains/*/bin/* 2>/dev/null || true
           echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
           echo "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin" >> "$GITHUB_PATH"
-          echo "两套装好了："
+          echo "$T32" >> "$GITHUB_PATH"
+          echo "三套装好了："
           /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc --version | head -1 || true
           /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --version | head -1 || true
+          "$T32/arm-none-eabi-gcc" --version | head -1 || true
           rm -f /tmp/tc.pkg
 
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
