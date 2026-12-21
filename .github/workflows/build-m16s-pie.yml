@@ -1,12 +1,13 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 10 版
+# M16S 安卓 9 云编译流程 · 第 11 版
 # 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
 #
-# 第 10 版相对第 9 版只改一处：把第 8 版「换系统分词工具」那段换掉。
-#   第 8 版为了躲旧工具崩溃，换成了系统里较新的版本；
-#   但新版本生成的代码和这棵老树自带的头文件对不上，编到 50% 报错。
-#   这一版改成：用源码树自带的同版本源码，在这台机器上重新编一个。
-#   版本和老树匹配，又不会在新系统上崩。关语言环境那条保留。
+# 第 11 版相对第 10 版只改两处，都是补第四套写死的编译器：
+#   1. 装环境那步加一个系统自带的 32 位 ARM 编译器（兜底用）
+#   2. 补编译器那步加第四套：打包设备树（dt.img）时源码写死要
+#      gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf，
+#      前几版只补了同版本的 64 位那套，漏了这个 32 位兄弟。
+#      同样「先验货、再回退、最后用系统编译器顶上」。
 # 其余一行没动。
 #
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
@@ -85,6 +86,7 @@ jobs:
             git-lfs python2 python2-dev openjdk-8-jdk ccache \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             bison gperf libxml2-utils make zip \
             flex curl libncurses5-dev libssl-dev zlib1g-dev gawk \
             device-tree-compiler liblz4-tool
@@ -250,15 +252,37 @@ jobs:
             fi
           fi
 
-          # 给可执行文件补执行权限，并把三个目录加进命令搜索路径
+          # 第四套（第 11 版新增）：打包设备树时写死要的 32 位 ARM 编译器
+          # 写死位置：/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-
+          # 和上面第二套是同一版本的 32 位兄弟，别混
+          T32ARM=/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin
+          if [ ! -x "$T32ARM/arm-linux-gnueabihf-gcc" ]; then
+            if fetch_verified \
+              "https://releases.linaro.org/components/toolchain/binaries/6.3-2017.02/arm-linux-gnueabihf/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
+              "https://build.khadas.com/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz" \
+              "http://build.khadas.com:8080/khadas/fenix/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf.tar.xz"; then
+              sudo tar -xf /tmp/tc.pkg -C /opt/toolchains
+            else
+              echo "第四套没下到，用系统同类编译器顶上"
+              sudo mkdir -p "$T32ARM"
+              for t in gcc cpp ld objcopy objdump nm strip ar as ranlib readelf size; do
+                [ -x "/usr/bin/arm-linux-gnueabihf-$t" ] && \
+                  sudo ln -sf "/usr/bin/arm-linux-gnueabihf-$t" "$T32ARM/arm-linux-gnueabihf-$t"
+              done
+            fi
+          fi
+
+          # 给可执行文件补执行权限，并把四个目录加进命令搜索路径
           sudo chmod +x /opt/toolchains/*/bin/* 2>/dev/null || true
           echo "/opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin" >> "$GITHUB_PATH"
           echo "/opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin" >> "$GITHUB_PATH"
           echo "$T32" >> "$GITHUB_PATH"
-          echo "三套装好了："
+          echo "$T32ARM" >> "$GITHUB_PATH"
+          echo "四套装好了："
           /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc --version | head -1 || true
           /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc --version | head -1 || true
           "$T32/arm-none-eabi-gcc" --version | head -1 || true
+          "$T32ARM/arm-linux-gnueabihf-gcc" --version | head -1 || true
           rm -f /tmp/tc.pkg
 
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
