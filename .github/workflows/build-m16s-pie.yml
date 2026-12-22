@@ -1,47 +1,24 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 16 版
-# 放的位置：仓库里 .github/workflows/ 目录下，文件名随意（建议 build-m16s-pie.yml）
+# M16S 安卓 9 云编译流程 · 第 18 版
+# 放的位置：仓库 .github/workflows/ 下（建议 build-m16s-pie.yml）
 #
-# 第 15 版只修第四套（打包设备树用的 32 位 ARM 编译器）：
-#   第 14 版用的中科院镜像两个地址在编译机上都是 404，
-#   系统里也确实没有 /usr/bin/arm-linux-gnueabihf-gcc，所以验货挡住了。
-#   现实测出三个不同域名的镜像都有同版本同名的真包
-#   （北外 / 南大 / 清华，103381028 字节，tar 能列、里面就有
-#    bin/arm-linux-gnueabihf-gcc），解压出来的目录名正好等于源码
-#   写死的目录名，解压即用、不需要软链；本地实测该 gcc 6.3.1 可直接
-#   运行、无缺失动态库。
-#   注意：这类镜像会限流，同一域名连续请求第二次可能变 403/网页，
-#   所以三个域名分散排开，fetch_verified 会逐个试且只认真压缩包。
-#   实测不达的候选：中科院 403、USTC 403、上海交大 404、阿里云 403、
-#   华为云 403、Arm 官网 403、releases.linaro.org 老域名返回网页。
+# 本版三件事：
+#   1. 去掉网页上的「编译目标」输入框，目标写死在 env 里的
+#      LUNCH_TARGET = hertz-userdebug（上游参考板配置的产品名）
+#      网页上只剩一个绿色「运行工作流」按钮。
+#   2. 挂上游板子配置：repo init 之后把仓库里的
+#      local_manifests/m16s.xml 复制进 .repo/local_manifests/，
+#      repo 才会读它。用「新增一个项目」的方式，不动主清单原有的
+#      device/khadas，这样原来那套打包链条（common_partition.xml、
+#      dtsi2xml.sh、kvim2/upgrade 等）全部保留，不会被换掉。
+#      已核实：那个上游分支里没有 kvim2 目录、也没有那两个打包脚本，
+#      所以整体替换会直接毁掉打包链条，不能那么做。
+#   3. 编译前跑 scripts/align_partitions.sh 做分区对齐与对照打印，
+#      并在总预检里试跑一次 lunch，目标名不对几分钟内就停。
 #
-# 另外在第 2 步显式补装并当场打印系统里的 32 位 ARM 编译器，
-# 万一清华在编译机上也不通，还能靠 apt 这一层顶上（并打印诊断信息）。
-#
-# 第 14 版的三件事保持不变：
-#   1. 四个写死位置编译前逐个验货并就地补齐
-#   2. 「补齐老编译器 + 验货」已前置到拉源码之前（缺件几分钟内就失败）
-#   3. 「编译前总预检」把后面 50% 能静态查到的依赖一次性全验完
-#
-# 已静态核实过、会随拉源码一起就位的后续依赖：
-#   - make otapackage 确实产出 out/target/product/<目标>/update.img
-#   - aml_image_v2_packer 在 vendor/amlogic/common/tools/aml_upgrade/ 下
-#   - platform.conf / aml_sdc_burn.ini / DDR 临时引导文件在 kvim2/upgrade/ 下
-#   - common_partition.xml / dtsi2xml.sh 在 device/khadas/common/ 下
-# 其余一行没动。
-#
-# ---- 第 16 版本次改动 ----
-#   编到 55% 时内核要把 zImage 封成 uImage，内核自带脚本
-#   scripts/mkuboot.sh 会找 mkimage（给 U-Boot 镜像加头部的小工具），
-#   找不到就报 "mkimage command not found"。它来自系统包 u-boot-tools，
-#   之前装环境名单里漏了，编译前总预检的命令清单也漏了。
-#   本版：第 2 步装 u-boot-tools（并留老包名兜底），
-#   第 7 步总预检把 mkimage 和其他主机工具一并硬验，缺就停在编译前。
-#   已核对内核源码：scripts/mkuboot.sh 只找 mkimage 这一个外部命令；
-#   其余打包用的 dtc / minigzip / mkbootimg / aml_image_v2_packer
-#   都在源码树或已装包里，前几版已验过。
-#
-# 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单
+# 第 17 版的两道保险（关地址随机化 + 关预编译优化）全部保留，
+# 前面 16 版的环境修复、手动按钮、草稿发行版、不动启动层也全保留。
+# 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 # ============================================================
 
 # name：这个流程在网页上显示的名字
@@ -49,17 +26,8 @@ name: M16S 安卓9 手动编译
 
 # on：什么时候跑。这里只写 workflow_dispatch（手动按钮），没有任何自动触发
 on:
+  # 手动按钮。不写 inputs，网页上就没有要填的空了
   workflow_dispatch:
-    # inputs：点「运行工作流」时网页上让你填的空
-    inputs:
-      lunch_target:
-        description: '编译目标（先沿用现成的，后面换成我们自己的板子）'
-        required: true
-        default: 'kvim2-userdebug'
-      draft_tag:
-        description: '草稿发行版的标记名（只是个名字，不会真的生成版本标记）'
-        required: true
-        default: 'm16s-pie-draft'
 
 # permissions：给网站自带的临时通行证开权限
 # contents: write = 能往仓库里写东西（创建草稿发行版需要）
@@ -75,6 +43,11 @@ env:
   # 我们自己的仓库地址（只是清单来源，里面没有别人的源码）
   MANIFEST_URL: https://github.com/ruoshui66697/16s.git
   MANIFEST_BRANCH: main
+  # 第 18 版：编译目标写死，不再从网页输入框读
+  # hertz = 上游那份板子配置的产品名；userdebug = 调试版
+  LUNCH_TARGET: hertz-userdebug
+  # 草稿发行版的标记名，只是名字，不会真的生成版本标记
+  DRAFT_TAG: m16s-pie-draft
 
 # jobs：要跑的活儿。这里只用一个任务，避免中间传大文件
 jobs:
@@ -152,6 +125,15 @@ jobs:
           echo "===== 镜像封装工具 ====="
           command -v mkimage || true
           mkimage -V 2>/dev/null | head -1 || true
+          # 第 17 版补 A：关掉编译机的内存地址随机化
+          # 老安卓 9 的启动镜像工具要映射到固定低地址，新内核默认随机化
+          # 会把它甩到高地址导致中止。写不动只提示，不挡路（还有 B 兜底）
+          if sudo sysctl -w kernel.randomize_va_space=0; then
+            echo "地址随机化已关闭"
+          else
+            echo "提示：这台机器不让改地址随机化，靠 B 方案兜底"
+          fi
+          echo -n "randomize_va_space = "; cat /proc/sys/kernel/randomize_va_space
           # 让 python 这条命令指向 python2
           sudo ln -sf /usr/bin/python2 /usr/bin/python
           python --version
@@ -414,6 +396,13 @@ jobs:
           export PATH="$HOME/bin:$PATH"
           # repo init：指定「清单在哪个仓库、哪个分支、哪个文件」
           repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
+          # 第 18 版：把仓库里的附加清单放进 repo 认的位置
+          # 清单仓库本身被 repo init 放在 .repo/manifests 下
+          mkdir -p .repo/local_manifests
+          cp .repo/manifests/local_manifests/m16s.xml .repo/local_manifests/m16s.xml
+          test -f .repo/local_manifests/m16s.xml || { echo "附加清单没放进去"; exit 1; }
+          echo "===== 已启用的附加清单 ====="
+          cat .repo/local_manifests/m16s.xml
           # repo sync：真正把上游源码拉下来；断了就重试，官方文档也建议重复跑
           n=0
           until repo sync -c --no-tags --no-clone-bundle -j4 --force-sync; do
@@ -428,6 +417,40 @@ jobs:
           echo "源码就位，占用："
           du -sh "$WORK" || true
           df -h
+
+      # ---- 第 5.5 步（第 17 版新增）：关掉预编译优化 ----
+      # 只改临时盘上刚拉下来的源码树，不写我们仓库、不碰设备
+      - name: 关掉预编译优化（绕开老工具的固定地址问题）
+        run: |
+          cd "$WORK"
+          # userdebug 目标会在构建脚本里被强制改回 true，所以两处都要处理
+          if [ -f build/core/board_config.mk ]; then
+            sed -i -E 's/^[[:space:]]*WITH_DEXPREOPT[[:space:]]*[:?]?=[[:space:]]*true/WITH_DEXPREOPT := false/' \
+              build/core/board_config.mk
+            echo "board_config.mk 里的 WITH_DEXPREOPT："
+            grep -n "WITH_DEXPREOPT" build/core/board_config.mk || true
+          else
+            echo "提示：没找到 build/core/board_config.mk，跳过这处"
+          fi
+          if [ -f build/core/dex_preopt_config.mk ]; then
+            sed -i '/pretty-error.*DEXPREOPT must be enabled/d' build/core/dex_preopt_config.mk
+            echo "强制报错行检查（应无输出）："
+            grep -n "DEXPREOPT must be enabled" build/core/dex_preopt_config.mk || true
+          else
+            echo "提示：没找到 build/core/dex_preopt_config.mk，跳过这处"
+          fi
+
+      # ---- 第 5.8 步（第 18 版新增）：分区对齐 ----
+      # 脚本随清单仓库一起被拉到 .repo/manifests 下，不需要额外下载
+      - name: 分区对齐（编译前）
+        run: |
+          cd "$WORK"
+          S=.repo/manifests/scripts/align_partitions.sh
+          test -f "$S" || { echo "没找到分区对齐脚本 $S"; exit 1; }
+          bash "$S"
+          test -d device/hertz/hertz || { echo "上游板子配置没拉下来"; exit 1; }
+          echo "板子配置就位："
+          ls -l device/hertz/hertz/BoardConfig.mk device/hertz/hertz/hertz.mk
 
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
@@ -488,6 +511,34 @@ jobs:
             if [ -x "$(readlink -f "$f" 2>/dev/null)" ]; then echo "OK   $f"
             else echo "缺失编译器 $f"; fail=1; fi
           done
+          echo "===== 第 18 版：目标与上游配置专项 ====="
+          echo "写死的目标：$LUNCH_TARGET"
+          # 试跑一次 lunch，目标名不存在就在这里停，不会跑几小时才炸
+          source build/envsetup.sh >/dev/null 2>&1 || true
+          if lunch "$LUNCH_TARGET" >/dev/null 2>&1; then
+            echo "OK   目标 $LUNCH_TARGET 可用"
+          else
+            echo "目标 $LUNCH_TARGET 不可用，停在编译之前"
+            exit 1
+          fi
+          echo "===== 上游板子配置文件 ====="
+          need device/hertz/hertz/BoardConfig.mk
+          need device/hertz/hertz/hertz.mk
+          need device/hertz/hertz/AndroidProducts.mk
+          need device/hertz/hertz/upgrade/platform.conf
+          need device/hertz/hertz/upgrade/aml_sdc_burn.ini
+          echo "===== 原打包链条仍在（没被换掉）====="
+          need device/khadas/common/common_partition.xml
+          need device/khadas/common/dtsi2xml.sh
+          echo "===== 第 17 版两道保险确认 ====="
+          echo -n "randomize_va_space = "; cat /proc/sys/kernel/randomize_va_space
+          echo "WITH_DEXPREOPT（板上赋值）："
+          grep -n "WITH_DEXPREOPT" build/core/board_config.mk 2>/dev/null || echo "  无显式赋值"
+          if grep -q "DEXPREOPT must be enabled" build/core/dex_preopt_config.mk 2>/dev/null; then
+            echo "注意：强制报错行仍在，可能影响 userdebug 构建"
+          else
+            echo "OK   强制报错行已去掉"
+          fi
           echo "===== 空间 ====="
           df -h
           if [ "$fail" != 0 ]; then
@@ -526,9 +577,10 @@ jobs:
           fi
           # source / lunch：进入这套源码的编译环境、选编译目标
           source build/envsetup.sh
-          lunch "${{ inputs.lunch_target }}"
+          lunch "$LUNCH_TARGET"
           # otapackage = 编出完整线刷包（网站说的 update.img）
-          make -j"$(nproc)" otapackage
+          # 第 17 版：命令行再传一次 WITH_DEXPREOPT=false，防止被环境变量覆盖
+          make -j"$(nproc)" WITH_DEXPREOPT=false otapackage
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
           test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
           echo "成品大小（字节）："
@@ -552,7 +604,7 @@ jobs:
             echo "成品达到 2GiB 上限，需要拆分后再传"
             exit 1
           fi
-          TAG="${{ inputs.draft_tag }}"
+          TAG="$DRAFT_TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "草稿已存在，覆盖同名附件"
             gh release upload "$TAG" "$IMG" --clobber
