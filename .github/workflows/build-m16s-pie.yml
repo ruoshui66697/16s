@@ -38,6 +38,18 @@
 # 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 # ============================================================
+#
+# 第 22 版（新增，只动编译步骤与新增两个失败步骤）：
+#   上一次跑到 86% 无任何编译错误就断了，属于跑机器资源被掐，不是代码问题。
+#   1. 受控并发：不再用 make -j"$(nproc)" 全核跑，按可用内存算槽位并封顶 3。
+#   2. 编译输出 tee 到临时盘 build.log；后台每分钟采样内存/磁盘到 res.log。
+#   3. 失败时自动生成几十 KB 的 m16s-fail-summary.txt 并上传为 artifact，
+#      内含资源快照、末 200 行日志、关键错误行、最后进度、资源曲线、起止时间。
+#      → 以后不依赖网页「下载日志归档」（曾出过 22 字节空包）、不用令牌、不用抓错命令。
+#   4. 编译前打印资源基线，编译前后有 UTC 时间，可直接分辨是否 6 小时超时。
+#
+# 第 21 版及以前全部成果保留。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -682,13 +694,79 @@ jobs:
           # 第 20 版：SKIP_ABI_CHECKS 是 AOSP 官方的 ABI 检查总开关；
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
-          make -j"$(nproc)" WITH_DEXPREOPT=false SKIP_ABI_CHECKS=true otapackage
+
+          # ---- 第 22 版：受控并发（上次 86% 无编译错误被掐，疑为全核并发打爆内存）----
+          NPROC=$(nproc)
+          MEM_KB=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+          MEM_GB=$(( MEM_KB / 1024 / 1024 ))
+          J=$NPROC
+          [ "$J" -gt 3 ] && J=3
+          SLOTS=$(( MEM_GB / 4 ))
+          [ "$SLOTS" -lt "$J" ] && J=$SLOTS
+          [ "$J" -lt 1 ] && J=1
+          echo "===== 第 22 版资源基线 ====="
+          echo "nproc=$NPROC  MemAvailable=${MEM_GB}G  采用并发 J=$J"
+          free -h
+          df -h "$WORK"
+          date -u '+编译开始(UTC) %F %T'
+
+          # 后台每分钟采样内存/磁盘，失败时能从曲线看出是不是慢慢耗光
+          ( while true; do
+              echo "$(date -u +%T) mem_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo) disk_kb=$(df -P "$WORK" | tail -1 | awk '{print $4}')"
+              sleep 60
+            done > "$WORK/res.log" 2>&1 ) &
+          MON=$!
+          trap 'kill $MON 2>/dev/null || true' EXIT
+
+          # tee 留一份在临时盘，失败摘要步骤才能读到「日志最后 200 行」
+          set -o pipefail
+          make -j"$J" WITH_DEXPREOPT=false SKIP_ABI_CHECKS=true otapackage 2>&1 | tee "$WORK/build.log"
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
           test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
           echo "成品大小（字节）："
           stat -c%s "$IMG"
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ccache -s
+          date -u '+编译结束(UTC) %F %T'
+          free -h
+          df -h "$WORK"
+
+      # ---- 第 22 版：失败时生成小摘要并上传（替代抽风的日志归档）----
+      - name: 失败摘要（小文件，不依赖日志归档）
+        if: failure() || cancelled()
+        run: |
+          cd "$WORK"
+          S="$WORK/m16s-fail-summary.txt"
+          {
+            echo "===== M16S 失败摘要（第 22 版）====="
+            date -u '+结束(UTC) %F %T'
+            echo
+            echo "----- 资源快照 -----"
+            free -h
+            df -h "$WORK"
+            echo
+            echo "----- 资源采样曲线（末 40 行：时间 / 可用内存 kB / 剩余磁盘 kB）-----"
+            tail -n 40 res.log 2>/dev/null || echo "（没有采样记录，说明停在编译之前）"
+            echo
+            echo "----- 编译日志最后 200 行 -----"
+            tail -n 200 build.log 2>/dev/null || echo "（没有 build.log，说明停在编译之前）"
+            echo
+            echo "----- 关键错误行（末 50 条）-----"
+            grep -nEi 'FAILED:|ninja:? (failed|stopped)|error:|fatal error|make(\[[0-9]+\])?: \*\*\*|cannot open|No space left|Killed|OOM|out of memory|cannot allocate|仍然缺失|没补齐|没落地|没找到|停在编译之前|exit (code|status) [1-9]' build.log 2>/dev/null | tail -n 50
+            echo
+            echo "----- 最后一次编译进度 -----"
+            grep -Eo '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' build.log 2>/dev/null | tail -n 3
+          } > "$S" 2>&1
+          echo "摘要大小：$(stat -c%s "$S") 字节"
+          tail -n 60 "$S"
+
+      - name: 上传失败摘要
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m16s-fail-summary
+          path: ${{ env.WORK }}/m16s-fail-summary.txt
+          if-no-files-found: warn
 
       # ---- 第 9 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
@@ -725,4 +803,6 @@ jobs:
         if: always()
         run: |
           ccache -s || true
+          free -h || true
           df -h || true
+          date -u '+收尾(UTC) %F %T' || true
