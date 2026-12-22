@@ -1,29 +1,39 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 20 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 19 版）
+# M16S 安卓 9 云编译流程 · 第 21 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 20 版）
 #
-# 第 19 版跑到 92% 又停在同一个 mmap 错（第三次）。回显把底翻出来了：
-#   A 关地址随机化生效了（randomize_va_space = 0），但不够——新内核仍把
-#     映射放到高位 0x7fff...，老工具要低地址 0x704c2000。
-#   B 关预编译优化压根没生效：脚本去 build/core/ 找两个文件，这套源码
-#     按清单挂在 build/make/（主清单 android_build_make path="build/make"），
-#     于是「没找到，跳过」；总预检又把「文件不存在」当成「已去掉」，打印 OK 放行。
+# 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
+#   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
+#   其 core/ 下只有 dex_preopt.mk / dex_preopt_libart.mk / product_config.mk 等，
+#   根本没有 board_config.mk 和 dex_preopt_config.mk（那是 Android 10+ 的文件）。
+#   第 17/19 版找 build/core/、第 20 版找 build/make/core/，都是在找不存在的文件。
 #
-# 本版改法（全部只动临时盘上的源码树，不进我们仓库）：
-#   1. 两个文件路径改对：build/make/core/board_config.mk、
-#      build/make/core/dex_preopt_config.mk。
-#   2. B 方案三层压死：板上 WITH_DEXPREOPT 压成 false；
-#      dex_preopt_config.mk 里 ENABLE_PREOPT_BOOT_IMAGES 压空（boot.art 这条
-#      ninja 边直接消失）；删掉 userdebug 的 pretty-error 强制报错行；
-#      make 命令行仍传 WITH_DEXPREOPT=false。文件找不到就 exit 1，不许跳过。
-#   3. 总预检改成「硬验改后内容」，文件不存在或没改到位一律 fail=1，
-#      不再出现「文件不存在 → 打印 OK」那种误判。
-#   4. 顺手拆掉 86% 处那条 VNDK ABI 隐患
-#      （libstagefright_soft_amrnbenc's ABI has EXTENDING CHANGES）：
-#      编译时移走该库的 lsdump 参考 dump、并传 SKIP_ABI_CHECKS=true；
-#      预检里核对该库剩余参考 dump 为 0。这一轮虽然没挡路，但不等它炸。
+# 真实机制（已把上游仓库对应分支文件拉下来逐行核过）：
+#   main.mk:170 无条件 include build/make/core/dex_preopt.mk
+#     L20  DEX_PREOPT_DEFAULT ?= true       → apps 都预编译
+#     L37  WITH_DEXPREOPT ?= true           → 命令行传参被 soong_ui 过滤，不可靠
+#     L55  pretty-error: DEXPREOPT must be enabled for user and userdebug builds
+#     L78  include dex_preopt_libart.mk     → 无条件
+#     L88  DEXPREOPT_ONE_FILE_DEPENDENCY_BUILT_BOOT_PREOPT := boot.art
+#   dex_preopt_libart.mk:140/145 无条件 include dex_preopt_libart_boot.mk
+#     → 那条规则就是日志里 dex2oatd + patchoatd 的命令行（逐字对得上）
 #
-# 第 17/18/19 版成果全保留：去输入框、写死目标 hertz-userdebug、
+# 本版改法（只动临时盘源码树，不进仓库）：
+#   1. 用 find 动态定位 dex_preopt.mk / dex_preopt_libart.mk，不再猜路径。
+#   2. DEX_PREOPT_DEFAULT 改 false（apps 不预编译，就不依赖 boot.art）；
+#      WITH_DEXPREOPT 在 linux 块开头压成 false；
+#      WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY 设 true 绕过 userdebug 强制检查；
+#      pretty-error 行删掉。
+#   3. dex_preopt_libart.mk 里把 boot art 规则整段用
+#      ifeq (true,$(WITH_DEXPREOPT)) 包住 —— boot.art 规则直接不定义，
+#      这是「不调用 dex2oatd/patchoatd」的硬保证，不靠任何环境变量。
+#   4. 每一步都硬验改后内容，找不到文件 / 没改到位一律 exit 1；
+#      总预检也改成核这些真实文件，不再出现「文件不存在 → 打印 OK」。
+#
+# 顺手保留第 20 版的 VNDK 隐患处理（86% 处 libstagefright_soft_amrnbenc
+# 的 ABI has EXTENDING CHANGES）：编译时移走该库参考 dump + SKIP_ABI_CHECKS。
+#
+# 第 17/18/19/20 版成果全保留：去输入框、写死目标 hertz-userdebug、
 # 上游配置整体替换 device/khadas、补齐打包脚本、分区对齐、四套编译器、
 # 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
@@ -442,40 +452,56 @@ jobs:
           echo "===== 已补齐 ====="
           ls -l device/khadas/common/common_partition.xml device/khadas/common/dtsi2xml.sh
 
-      # ---- 第 5.5 步（第 20 版重写）：关掉预编译优化，三层压死 ----
+      # ---- 第 5.5 步（第 21 版重写）：按真实构建系统结构关掉预编译 ----
       # 只改临时盘上刚拉下来的源码树，不写我们仓库、不碰设备
       - name: 关掉预编译优化（绕开老工具的固定地址问题）
         run: |
           cd "$WORK"
-          BC=build/make/core/board_config.mk
-          DC=build/make/core/dex_preopt_config.mk
-          # 文件必须在，不许「没找到，跳过」
-          if [ ! -f "$BC" ]; then echo "没找到 $BC，B 方案无法落地，停在编译之前"; exit 1; fi
-          if [ ! -f "$DC" ]; then echo "没找到 $DC，B 方案无法落地，停在编译之前"; exit 1; fi
+          # 动态定位，不猜路径；这两个文件在 Android 9 的 build/make/core/ 下
+          DP=build/make/core/dex_preopt.mk
+          [ -f "$DP" ] || DP=$(find build -path '*/core/dex_preopt.mk' -print -quit)
+          if [ -z "$DP" ] || [ ! -f "$DP" ]; then echo "没找到 dex_preopt.mk，停在编译之前"; exit 1; fi
+          DLA="$(dirname "$DP")/dex_preopt_libart.mk"
+          if [ ! -f "$DLA" ]; then echo "没找到 $DLA，停在编译之前"; exit 1; fi
+          echo "真实路径：$DP"
+          echo "真实路径：$DLA"
 
-          # 第一层：板上把 WITH_DEXPREOPT 压成 false
-          sed -i -E 's/^[[:space:]]*WITH_DEXPREOPT[[:space:]]*[:?+]?=[[:space:]]*true/WITH_DEXPREOPT := false/' "$BC"
-          # 末尾再无条件追加一次，覆盖任何条件块里的赋值
-          echo "WITH_DEXPREOPT := false" >> "$BC"
-          echo "board_config.mk 里的 WITH_DEXPREOPT："
-          grep -n "WITH_DEXPREOPT" "$BC"
-          if ! grep -qE '^WITH_DEXPREOPT[[:space:]]*:=[[:space:]]*false' "$BC"; then
-            echo "B 方案没落地：WITH_DEXPREOPT 不是 false"; exit 1
-          fi
+          # 第一层：apps 不预编译 → 不再依赖 boot.art
+          sed -i -E 's/^DEX_PREOPT_DEFAULT[[:space:]]*\?=[[:space:]]*true/DEX_PREOPT_DEFAULT ?= false/' "$DP"
+          # 第二层：WITH_DEXPREOPT 在 linux 块开头压成 false，并绕过 userdebug 强制检查
+          sed -i '/^ifeq (\$(HOST_OS),linux)/a WITH_DEXPREOPT := false\nWITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true' "$DP"
+          # 第三层：删掉强制报错行（双保险）
+          sed -i '/pretty-error.*DEXPREOPT must be enabled/d' "$DP"
 
-          # 第二层：把 ENABLE_PREOPT_BOOT_IMAGES 压空，boot.art 这条 ninja 边直接消失
-          sed -i -E 's/^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=.*/ENABLE_PREOPT_BOOT_IMAGES :=/' "$DC"
-          # 第三层：删掉 userdebug 强制报错行
-          sed -i '/pretty-error.*DEXPREOPT must be enabled/d' "$DC"
-          echo "===== dex_preopt_config.mk 改后 ====="
-          grep -nE "ENABLE_PREOPT|ENABLE_PREOPT_BOOT_IMAGES|DEXPREOPT must be enabled" "$DC" || true
-          if grep -q "DEXPREOPT must be enabled" "$DC"; then
-            echo "强制报错行仍在，停在编译之前"; exit 1
-          fi
-          if grep -qE '^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=[[:space:]]*true' "$DC"; then
-            echo "ENABLE_PREOPT_BOOT_IMAGES 没压空，停在编译之前"; exit 1
-          fi
-          echo "B 方案三层已落地：boot.art 不会再被编出来"
+          echo "===== dex_preopt.mk 改后关键行 ====="
+          grep -nE 'DEX_PREOPT_DEFAULT|WITH_DEXPREOPT|DEXPREOPT must be enabled' "$DP" || true
+          grep -q '^DEX_PREOPT_DEFAULT ?= false' "$DP" || { echo "DEX_PREOPT_DEFAULT 没改成 false"; exit 1; }
+          grep -q '^WITH_DEXPREOPT := false' "$DP" || { echo "WITH_DEXPREOPT 没压成 false"; exit 1; }
+          grep -q '^WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true' "$DP" || { echo "强制检查没绕过"; exit 1; }
+          grep -q 'DEXPREOPT must be enabled' "$DP" && { echo "强制报错行仍在"; exit 1; }
+
+          # 第四层（硬保证）：boot art 规则整段用条件包住，直接不定义
+          python3 - "$DLA" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf8', errors='replace').read()
+          if 'ifeq (true,$(WITH_DEXPREOPT))' in s:
+              print('已经包过条件块')
+              sys.exit(0)
+          a = s.index('LIBART_TARGET_BOOT_ART_VDEX_INSTALLED_SHARED_FILES :=')
+          b = s.index('########################################################################\n# For a single jar or APK')
+          block = s[a:b]
+          if 'dex_preopt_libart_boot.mk' not in block:
+              print('错误：boot art 规则不在待包裹段内')
+              sys.exit(1)
+          s = s[:a] + 'ifeq (true,$(WITH_DEXPREOPT))\n' + block + 'endif  # WITH_DEXPREOPT\n\n' + s[b:]
+          open(p, 'w', encoding='utf8').write(s)
+          print('boot art 规则段已用 ifeq (true,$(WITH_DEXPREOPT)) 包住')
+          PY
+          echo "===== dex_preopt_libart.mk 改后关键行 ====="
+          grep -nE 'ifeq \(true,\$\(WITH_DEXPREOPT\)\)|dex_preopt_libart_boot.mk|endif  # WITH_DEXPREOPT' "$DLA" || true
+          grep -q 'ifeq (true,$(WITH_DEXPREOPT))' "$DLA" || { echo "条件块没加上"; exit 1; }
+          echo "B 方案已落地：boot.art 规则不存在，dex2oatd/patchoatd 不会被调用"
 
       # ---- 第 5.6 步（第 20 版新增）：拆掉 VNDK ABI 检查隐患 ----
       # 86% 处打印过 libstagefright_soft_amrnbenc's ABI has EXTENDING CHANGES，
@@ -588,27 +614,24 @@ jobs:
           need device/khadas/common/factory.mk
           need device/khadas/common/common_partition.xml
           need device/khadas/common/dtsi2xml.sh
-          echo "===== 第 20 版两道保险硬验（文件不存在 / 没改到位一律判失败）====="
+          echo "===== 第 21 版关预编译硬验（基于真实文件，缺失/没改到位一律判失败）====="
           echo -n "randomize_va_space = "; cat /proc/sys/kernel/randomize_va_space
-          BC=build/make/core/board_config.mk
-          DC=build/make/core/dex_preopt_config.mk
-          if [ ! -f "$BC" ] || [ ! -f "$DC" ]; then
-            echo "缺失 $BC 或 $DC"; fail=1
+          DP=build/make/core/dex_preopt.mk
+          [ -f "$DP" ] || DP=$(find build -path '*/core/dex_preopt.mk' -print -quit)
+          DLA="$(dirname "$DP")/dex_preopt_libart.mk"
+          if [ -z "$DP" ] || [ ! -f "$DLA" ]; then
+            echo "缺失 dex_preopt.mk 或 dex_preopt_libart.mk"; fail=1
           else
-            if grep -qE '^WITH_DEXPREOPT[[:space:]]*:=[[:space:]]*false' "$BC"; then
-              echo "OK   WITH_DEXPREOPT=false 已落地"
+            for chk in 'DEX_PREOPT_DEFAULT ?= false' 'WITH_DEXPREOPT := false' \
+                       'WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY := true'; do
+              if grep -qF "$chk" "$DP"; then echo "OK   $chk"; else echo "错误：缺 $chk"; fail=1; fi
+            done
+            if grep -q 'DEXPREOPT must be enabled' "$DP"; then echo "错误：强制报错行仍在"; fail=1
+            else echo "OK   强制报错行已去掉"; fi
+            if grep -q 'ifeq (true,$(WITH_DEXPREOPT))' "$DLA"; then
+              echo "OK   boot art 规则段已条件化（boot.art 不会编）"
             else
-              echo "错误：WITH_DEXPREOPT 不是 false"; fail=1
-            fi
-            if grep -q "DEXPREOPT must be enabled" "$DC"; then
-              echo "错误：强制报错行仍在"; fail=1
-            else
-              echo "OK   强制报错行已去掉"
-            fi
-            if grep -qE '^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=[[:space:]]*true' "$DC"; then
-              echo "错误：ENABLE_PREOPT_BOOT_IMAGES 没压空"; fail=1
-            else
-              echo "OK   ENABLE_PREOPT_BOOT_IMAGES 已压空（boot.art 不会编）"
+              echo "错误：boot art 规则段没包条件"; fail=1
             fi
           fi
           echo "===== VNDK ABI 隐患核查 ====="
