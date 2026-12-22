@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  M16S 附加清单 · 第 1 版
+  放到仓库 /local_manifests/m16s.xml
+  流程文件会在 repo init 之后把它复制进 .repo/local_manifests/，repo 才会读。
+
+  作用：只「新增」一份上游板子配置到临时盘的 device/hertz 目录，
+  不动主清单 default.xml 里任何一行，也不替换原来的 device/khadas。
+  编译时由 repo 按上游原地址拉到临时环境，我们仓库里始终只有清单和声明。
+
+  为什么用新增而不是替换：那个上游分支里没有 kvim2 目录，也没有
+  common_partition.xml 和 dtsi2xml.sh 这两个打包脚本。整体替换掉
+  device/khadas 会把现成的打包链条一起弄没。
+-->
+<manifest>
+  <!-- remote 复用主清单 default.xml 里已定义的 lineage-khadas，不重复声明 -->
+  <!-- khadas-hertz-pie-tappro9377 = 上游那份参考板配置的分支 -->
+  <project name="android_device_khadas"
+           path="device/hertz"
+           remote="lineage-khadas"
+           revision="khadas-hertz-pie-tappro9377" />
+</manifest>
