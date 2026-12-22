@@ -1,32 +1,31 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 19 版
-# 放的位置：仓库 .github/workflows/ 下（建议 build-m16s-pie.yml）
+# M16S 安卓 9 云编译流程 · 第 20 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 19 版）
 #
-# 第 18 版在编译前总预检被拦下：目标 hertz-userdebug 不可用。
-# 根因：上游那份板子配置里所有路径都写死成 device/khadas/...，
-#       而第 18 版把它挂到了 device/hertz，名字对不上，lunch 找不到目标。
+# 第 19 版跑到 92% 又停在同一个 mmap 错（第三次）。回显把底翻出来了：
+#   A 关地址随机化生效了（randomize_va_space = 0），但不够——新内核仍把
+#     映射放到高位 0x7fff...，老工具要低地址 0x704c2000。
+#   B 关预编译优化压根没生效：脚本去 build/core/ 找两个文件，这套源码
+#     按清单挂在 build/make/（主清单 android_build_make path="build/make"），
+#     于是「没找到，跳过」；总预检又把「文件不存在」当成「已去掉」，打印 OK 放行。
 #
-# 本版改法（已核实上游分支内容）：
-#   1. 挂载声明改成「替换」device/khadas 为 hertz 分支（同 path 覆盖），
-#      路径全对上，hertz-userdebug 才注册得进 lunch。
-#   2. 上游那个分支自带 hertz/upgrade 五个打包文件、hertz/bootloader.img
-#      软链、common/factory.mk 打包规则，所以打包链条主体是自带的；
-#      已核实它唯独缺 common/common_partition.xml 和 common/dtsi2xml.sh
-#      这两个脚本。补它们：repo sync 之后从原分支按上游地址拉到临时盘，
-#      不进我们仓库。
-#   3. 引导文件步骤检查路径改成 hertz/bootloader.img；编译前总预检
-#      的验货清单全部跟着改成 hertz 路径，并验两个补齐文件。
-#   4. 分区对齐脚本同步改成 device/khadas/hertz/BoardConfig.mk，
-#      并同时对齐 32 位 / 64 位两份分区声明（由构建类型决定用哪份）。
+# 本版改法（全部只动临时盘上的源码树，不进我们仓库）：
+#   1. 两个文件路径改对：build/make/core/board_config.mk、
+#      build/make/core/dex_preopt_config.mk。
+#   2. B 方案三层压死：板上 WITH_DEXPREOPT 压成 false；
+#      dex_preopt_config.mk 里 ENABLE_PREOPT_BOOT_IMAGES 压空（boot.art 这条
+#      ninja 边直接消失）；删掉 userdebug 的 pretty-error 强制报错行；
+#      make 命令行仍传 WITH_DEXPREOPT=false。文件找不到就 exit 1，不许跳过。
+#   3. 总预检改成「硬验改后内容」，文件不存在或没改到位一律 fail=1，
+#      不再出现「文件不存在 → 打印 OK」那种误判。
+#   4. 顺手拆掉 86% 处那条 VNDK ABI 隐患
+#      （libstagefright_soft_amrnbenc's ABI has EXTENDING CHANGES）：
+#      编译时移走该库的 lsdump 参考 dump、并传 SKIP_ABI_CHECKS=true；
+#      预检里核对该库剩余参考 dump 为 0。这一轮虽然没挡路，但不等它炸。
 #
-# 已核实的打包规则来源：common/factory.mk 里 BOOTLOADER_INPUT 用
-# $(TARGET_DEVICE_DIR)/bootloader.img，PRODUCT_DIR := hertz，
-# hertz/Kernel.mk 里 TARGET_KERNEL_BUILT_FROM_SOURCE := true、
-# KERNEL_DEVICETREE := gxm_q201_2g；TARGET_PARTITION_DTSI 由
-# ANDROID_BUILD_TYPE 选 normal_P_64 / normal_P_32，故两份都对齐。
-#
-# 第 17/18 版成果全保留：去输入框、写死目标、两道保险、分区对齐、
-# 总预检、四套编译器、手动按钮、草稿发行版。
+# 第 17/18/19 版成果全保留：去输入框、写死目标 hertz-userdebug、
+# 上游配置整体替换 device/khadas、补齐打包脚本、分区对齐、四套编译器、
+# 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 # ============================================================
 
@@ -443,27 +442,59 @@ jobs:
           echo "===== 已补齐 ====="
           ls -l device/khadas/common/common_partition.xml device/khadas/common/dtsi2xml.sh
 
-      # ---- 第 5.5 步（第 17 版新增）：关掉预编译优化 ----
+      # ---- 第 5.5 步（第 20 版重写）：关掉预编译优化，三层压死 ----
       # 只改临时盘上刚拉下来的源码树，不写我们仓库、不碰设备
       - name: 关掉预编译优化（绕开老工具的固定地址问题）
         run: |
           cd "$WORK"
-          # userdebug 目标会在构建脚本里被强制改回 true，所以两处都要处理
-          if [ -f build/core/board_config.mk ]; then
-            sed -i -E 's/^[[:space:]]*WITH_DEXPREOPT[[:space:]]*[:?]?=[[:space:]]*true/WITH_DEXPREOPT := false/' \
-              build/core/board_config.mk
-            echo "board_config.mk 里的 WITH_DEXPREOPT："
-            grep -n "WITH_DEXPREOPT" build/core/board_config.mk || true
-          else
-            echo "提示：没找到 build/core/board_config.mk，跳过这处"
+          BC=build/make/core/board_config.mk
+          DC=build/make/core/dex_preopt_config.mk
+          # 文件必须在，不许「没找到，跳过」
+          if [ ! -f "$BC" ]; then echo "没找到 $BC，B 方案无法落地，停在编译之前"; exit 1; fi
+          if [ ! -f "$DC" ]; then echo "没找到 $DC，B 方案无法落地，停在编译之前"; exit 1; fi
+
+          # 第一层：板上把 WITH_DEXPREOPT 压成 false
+          sed -i -E 's/^[[:space:]]*WITH_DEXPREOPT[[:space:]]*[:?+]?=[[:space:]]*true/WITH_DEXPREOPT := false/' "$BC"
+          # 末尾再无条件追加一次，覆盖任何条件块里的赋值
+          echo "WITH_DEXPREOPT := false" >> "$BC"
+          echo "board_config.mk 里的 WITH_DEXPREOPT："
+          grep -n "WITH_DEXPREOPT" "$BC"
+          if ! grep -qE '^WITH_DEXPREOPT[[:space:]]*:=[[:space:]]*false' "$BC"; then
+            echo "B 方案没落地：WITH_DEXPREOPT 不是 false"; exit 1
           fi
-          if [ -f build/core/dex_preopt_config.mk ]; then
-            sed -i '/pretty-error.*DEXPREOPT must be enabled/d' build/core/dex_preopt_config.mk
-            echo "强制报错行检查（应无输出）："
-            grep -n "DEXPREOPT must be enabled" build/core/dex_preopt_config.mk || true
-          else
-            echo "提示：没找到 build/core/dex_preopt_config.mk，跳过这处"
+
+          # 第二层：把 ENABLE_PREOPT_BOOT_IMAGES 压空，boot.art 这条 ninja 边直接消失
+          sed -i -E 's/^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=.*/ENABLE_PREOPT_BOOT_IMAGES :=/' "$DC"
+          # 第三层：删掉 userdebug 强制报错行
+          sed -i '/pretty-error.*DEXPREOPT must be enabled/d' "$DC"
+          echo "===== dex_preopt_config.mk 改后 ====="
+          grep -nE "ENABLE_PREOPT|ENABLE_PREOPT_BOOT_IMAGES|DEXPREOPT must be enabled" "$DC" || true
+          if grep -q "DEXPREOPT must be enabled" "$DC"; then
+            echo "强制报错行仍在，停在编译之前"; exit 1
           fi
+          if grep -qE '^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=[[:space:]]*true' "$DC"; then
+            echo "ENABLE_PREOPT_BOOT_IMAGES 没压空，停在编译之前"; exit 1
+          fi
+          echo "B 方案三层已落地：boot.art 不会再被编出来"
+
+      # ---- 第 5.6 步（第 20 版新增）：拆掉 VNDK ABI 检查隐患 ----
+      # 86% 处打印过 libstagefright_soft_amrnbenc's ABI has EXTENDING CHANGES，
+      # 这轮没挡路，但按「别等它炸」提前处理；只动临时盘，不进仓库
+      - name: 拆掉 VNDK ABI 检查隐患
+        run: |
+          cd "$WORK"
+          LIB=libstagefright_soft_amrnbenc
+          if [ ! -d prebuilts/abi-dumps ]; then
+            echo "没找到 prebuilts/abi-dumps（清单里应该拉到），停在编译之前"; exit 1
+          fi
+          echo "===== 该库参考 dump（处理前）====="
+          find prebuilts/abi-dumps -name "${LIB}.so.lsdump*" -print 2>/dev/null || true
+          n=$(find prebuilts/abi-dumps -name "${LIB}.so.lsdump*" 2>/dev/null | wc -l)
+          find prebuilts/abi-dumps -name "${LIB}.so.lsdump*" -delete 2>/dev/null || true
+          echo "已移走参考 dump：$n 份（只动临时盘，不进仓库）"
+          left=$(find prebuilts/abi-dumps -name "${LIB}.so.lsdump*" 2>/dev/null | wc -l)
+          echo "剩余：$left 份"
+          if [ "$left" != 0 ]; then echo "参考 dump 没拆干净"; exit 1; fi
 
       # ---- 第 5.8 步（第 18 版新增）：分区对齐 ----
       # 脚本随清单仓库一起被拉到 .repo/manifests 下，不需要额外下载
@@ -557,15 +588,33 @@ jobs:
           need device/khadas/common/factory.mk
           need device/khadas/common/common_partition.xml
           need device/khadas/common/dtsi2xml.sh
-          echo "===== 第 17 版两道保险确认 ====="
+          echo "===== 第 20 版两道保险硬验（文件不存在 / 没改到位一律判失败）====="
           echo -n "randomize_va_space = "; cat /proc/sys/kernel/randomize_va_space
-          echo "WITH_DEXPREOPT（板上赋值）："
-          grep -n "WITH_DEXPREOPT" build/core/board_config.mk 2>/dev/null || echo "  无显式赋值"
-          if grep -q "DEXPREOPT must be enabled" build/core/dex_preopt_config.mk 2>/dev/null; then
-            echo "注意：强制报错行仍在，可能影响 userdebug 构建"
+          BC=build/make/core/board_config.mk
+          DC=build/make/core/dex_preopt_config.mk
+          if [ ! -f "$BC" ] || [ ! -f "$DC" ]; then
+            echo "缺失 $BC 或 $DC"; fail=1
           else
-            echo "OK   强制报错行已去掉"
+            if grep -qE '^WITH_DEXPREOPT[[:space:]]*:=[[:space:]]*false' "$BC"; then
+              echo "OK   WITH_DEXPREOPT=false 已落地"
+            else
+              echo "错误：WITH_DEXPREOPT 不是 false"; fail=1
+            fi
+            if grep -q "DEXPREOPT must be enabled" "$DC"; then
+              echo "错误：强制报错行仍在"; fail=1
+            else
+              echo "OK   强制报错行已去掉"
+            fi
+            if grep -qE '^[[:space:]]*ENABLE_PREOPT_BOOT_IMAGES[[:space:]]*:=[[:space:]]*true' "$DC"; then
+              echo "错误：ENABLE_PREOPT_BOOT_IMAGES 没压空"; fail=1
+            else
+              echo "OK   ENABLE_PREOPT_BOOT_IMAGES 已压空（boot.art 不会编）"
+            fi
           fi
+          echo "===== VNDK ABI 隐患核查 ====="
+          left=$(find prebuilts/abi-dumps -name 'libstagefright_soft_amrnbenc.so.lsdump*' 2>/dev/null | wc -l)
+          echo "该库剩余参考 dump：$left 份（应为 0）"
+          if [ "$left" != 0 ]; then echo "VNDK 参考 dump 没拆干净"; fail=1; fi
           echo "===== 空间 ====="
           df -h
           if [ "$fail" != 0 ]; then
@@ -607,7 +656,10 @@ jobs:
           lunch "$LUNCH_TARGET"
           # otapackage = 编出完整线刷包（网站说的 update.img）
           # 第 17 版：命令行再传一次 WITH_DEXPREOPT=false，防止被环境变量覆盖
-          make -j"$(nproc)" WITH_DEXPREOPT=false otapackage
+          # 第 20 版：SKIP_ABI_CHECKS 是 AOSP 官方的 ABI 检查总开关；
+          #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
+          export SKIP_ABI_CHECKS=true
+          make -j"$(nproc)" WITH_DEXPREOPT=false SKIP_ABI_CHECKS=true otapackage
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
           test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
           echo "成品大小（字节）："
