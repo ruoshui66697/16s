@@ -1,23 +1,32 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 18 版
+# M16S 安卓 9 云编译流程 · 第 19 版
 # 放的位置：仓库 .github/workflows/ 下（建议 build-m16s-pie.yml）
 #
-# 本版三件事：
-#   1. 去掉网页上的「编译目标」输入框，目标写死在 env 里的
-#      LUNCH_TARGET = hertz-userdebug（上游参考板配置的产品名）
-#      网页上只剩一个绿色「运行工作流」按钮。
-#   2. 挂上游板子配置：repo init 之后把仓库里的
-#      local_manifests/m16s.xml 复制进 .repo/local_manifests/，
-#      repo 才会读它。用「新增一个项目」的方式，不动主清单原有的
-#      device/khadas，这样原来那套打包链条（common_partition.xml、
-#      dtsi2xml.sh、kvim2/upgrade 等）全部保留，不会被换掉。
-#      已核实：那个上游分支里没有 kvim2 目录、也没有那两个打包脚本，
-#      所以整体替换会直接毁掉打包链条，不能那么做。
-#   3. 编译前跑 scripts/align_partitions.sh 做分区对齐与对照打印，
-#      并在总预检里试跑一次 lunch，目标名不对几分钟内就停。
+# 第 18 版在编译前总预检被拦下：目标 hertz-userdebug 不可用。
+# 根因：上游那份板子配置里所有路径都写死成 device/khadas/...，
+#       而第 18 版把它挂到了 device/hertz，名字对不上，lunch 找不到目标。
 #
-# 第 17 版的两道保险（关地址随机化 + 关预编译优化）全部保留，
-# 前面 16 版的环境修复、手动按钮、草稿发行版、不动启动层也全保留。
+# 本版改法（已核实上游分支内容）：
+#   1. 挂载声明改成「替换」device/khadas 为 hertz 分支（同 path 覆盖），
+#      路径全对上，hertz-userdebug 才注册得进 lunch。
+#   2. 上游那个分支自带 hertz/upgrade 五个打包文件、hertz/bootloader.img
+#      软链、common/factory.mk 打包规则，所以打包链条主体是自带的；
+#      已核实它唯独缺 common/common_partition.xml 和 common/dtsi2xml.sh
+#      这两个脚本。补它们：repo sync 之后从原分支按上游地址拉到临时盘，
+#      不进我们仓库。
+#   3. 引导文件步骤检查路径改成 hertz/bootloader.img；编译前总预检
+#      的验货清单全部跟着改成 hertz 路径，并验两个补齐文件。
+#   4. 分区对齐脚本同步改成 device/khadas/hertz/BoardConfig.mk，
+#      并同时对齐 32 位 / 64 位两份分区声明（由构建类型决定用哪份）。
+#
+# 已核实的打包规则来源：common/factory.mk 里 BOOTLOADER_INPUT 用
+# $(TARGET_DEVICE_DIR)/bootloader.img，PRODUCT_DIR := hertz，
+# hertz/Kernel.mk 里 TARGET_KERNEL_BUILT_FROM_SOURCE := true、
+# KERNEL_DEVICETREE := gxm_q201_2g；TARGET_PARTITION_DTSI 由
+# ANDROID_BUILD_TYPE 选 normal_P_64 / normal_P_32，故两份都对齐。
+#
+# 第 17/18 版成果全保留：去输入框、写死目标、两道保险、分区对齐、
+# 总预检、四套编译器、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 # ============================================================
 
@@ -418,6 +427,22 @@ jobs:
           du -sh "$WORK" || true
           df -h
 
+      # ---- 第 5.2 步（第 19 版新增）：补齐上游分支缺的两个打包脚本 ----
+      # 只落到临时源码树，不进我们仓库
+      - name: 补齐打包脚本
+        run: |
+          cd "$WORK"
+          BASE=https://raw.githubusercontent.com/Amlogic-Lineage/android_device_khadas/khadas-vims-pie_64/common
+          mkdir -p device/khadas/common
+          for f in common_partition.xml dtsi2xml.sh; do
+            curl -fL --retry 3 --connect-timeout 20 -o "device/khadas/common/$f" "$BASE/$f" \
+              || { echo "补齐失败：$f"; exit 1; }
+            test -s "device/khadas/common/$f" || { echo "补齐为空：$f"; exit 1; }
+          done
+          chmod +x device/khadas/common/dtsi2xml.sh
+          echo "===== 已补齐 ====="
+          ls -l device/khadas/common/common_partition.xml device/khadas/common/dtsi2xml.sh
+
       # ---- 第 5.5 步（第 17 版新增）：关掉预编译优化 ----
       # 只改临时盘上刚拉下来的源码树，不写我们仓库、不碰设备
       - name: 关掉预编译优化（绕开老工具的固定地址问题）
@@ -448,9 +473,9 @@ jobs:
           S=.repo/manifests/scripts/align_partitions.sh
           test -f "$S" || { echo "没找到分区对齐脚本 $S"; exit 1; }
           bash "$S"
-          test -d device/hertz/hertz || { echo "上游板子配置没拉下来"; exit 1; }
+          test -d device/khadas/hertz || { echo "上游板子配置没拉下来"; exit 1; }
           echo "板子配置就位："
-          ls -l device/hertz/hertz/BoardConfig.mk device/hertz/hertz/hertz.mk
+          ls -l device/khadas/hertz/BoardConfig.mk device/khadas/hertz/hertz.mk
 
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
@@ -464,7 +489,7 @@ jobs:
           test -f build/u-boot.bin || { echo "引导文件没生成"; exit 1; }
           echo "引导文件就位："
           ls -l build/u-boot.bin
-          ls -l "$WORK/device/khadas/kvim2/bootloader.img"
+          ls -l "$WORK/device/khadas/hertz/bootloader.img"
 
       # ---- 第 7 步：编译前一次性总预检（第 14 版新增）----
       # 把后面 50% 能静态查到的前置依赖全部在这里验完，
@@ -477,13 +502,13 @@ jobs:
             if [ -e "$1" ]; then echo "OK   $1"
             else echo "缺失 $1"; fail=1; fi
           }
-          echo "===== 打包配置文件 ====="
+          echo "===== 打包配置文件（第 19 版：hertz 路径 + 两个补齐文件）====="
           need device/khadas/common/common_partition.xml
           need device/khadas/common/dtsi2xml.sh
-          need device/khadas/kvim2/upgrade/platform.conf
-          need device/khadas/kvim2/upgrade/aml_sdc_burn.ini
-          need device/khadas/kvim2/upgrade/u-boot.bin.usb.bl2
-          need device/khadas/kvim2/upgrade/u-boot.bin.usb.tpl
+          need device/khadas/hertz/upgrade/platform.conf
+          need device/khadas/hertz/upgrade/aml_sdc_burn.ini
+          need device/khadas/hertz/upgrade/u-boot.bin.usb.bl2
+          need device/khadas/hertz/upgrade/u-boot.bin.usb.tpl
           echo "===== 打包工具 ====="
           need vendor/amlogic/common/tools/aml_upgrade/aml_image_v2_packer
           echo "===== 设备树打包所需 ====="
@@ -521,13 +546,15 @@ jobs:
             echo "目标 $LUNCH_TARGET 不可用，停在编译之前"
             exit 1
           fi
-          echo "===== 上游板子配置文件 ====="
-          need device/hertz/hertz/BoardConfig.mk
-          need device/hertz/hertz/hertz.mk
-          need device/hertz/hertz/AndroidProducts.mk
-          need device/hertz/hertz/upgrade/platform.conf
-          need device/hertz/hertz/upgrade/aml_sdc_burn.ini
-          echo "===== 原打包链条仍在（没被换掉）====="
+          echo "===== 上游板子配置文件（第 19 版：替换后的路径）====="
+          need device/khadas/hertz/BoardConfig.mk
+          need device/khadas/hertz/hertz.mk
+          need device/khadas/hertz/AndroidProducts.mk
+          need device/khadas/hertz/upgrade/platform.conf
+          need device/khadas/hertz/upgrade/aml_sdc_burn.ini
+          need device/khadas/hertz/bootloader.img
+          echo "===== 打包规则与补齐文件 ====="
+          need device/khadas/common/factory.mk
           need device/khadas/common/common_partition.xml
           need device/khadas/common/dtsi2xml.sh
           echo "===== 第 17 版两道保险确认 ====="
