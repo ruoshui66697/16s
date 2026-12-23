@@ -1,0 +1,133 @@
+name: M16S 诊断（不编译，20 分钟内出结果）
+
+on:
+  workflow_dispatch:
+
+env:
+  WORK: /mnt/work
+  MANIFEST_URL: https://github.com/ruoshui66697/16s.git
+  MANIFEST_BRANCH: main
+  LUNCH_TARGET: hertz-userdebug
+
+jobs:
+  probe:
+    # 必须和主编译流程用同一个 runs-on，否则挂载布局的结论不算数
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: 取出仓库里的清单文件
+        uses: actions/checkout@v4
+        with:
+          path: cfg
+
+      - name: 第 1 步 挂载布局（1 分钟，不依赖源码）
+        run: |
+          mkdir -p "$WORK" "$GITHUB_WORKSPACE/out_probe"
+          P="$GITHUB_WORKSPACE/out_probe"
+          {
+            echo "===== 机器 ====="
+            . /etc/os-release; echo "$PRETTY_NAME"
+            echo "nproc=$(nproc)"
+            free -h
+            echo "===== 设备号（数字相同即同一块盘）====="
+            stat -c '%d %n' / /mnt "$WORK" 2>&1 || true
+            echo "===== lsblk ====="
+            lsblk -f 2>&1 || true
+            echo "===== mount 关键行 ====="
+            mount | grep -E ' / |/mnt|/dev/root|overlay' || true
+            echo "===== df ====="
+            df -h
+            echo "===== 同一路径的 df ====="
+            df -h / /mnt "$WORK" 2>&1 || true
+            echo "===== /mnt 现有内容 ====="
+            du -sh /mnt "$WORK" 2>/dev/null || true
+            ls -la /mnt 2>&1 | head -30 || true
+          } | tee "$P/挂载布局.txt"
+          cat "$P/挂载布局.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 第 2 步 拉源码（不编译、不下编译器）
+        run: |
+          set -e
+          git config --global user.email "probe@local"
+          git config --global user.name "probe"
+          cd "$WORK"
+          if ! command -v repo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq repo || \
+              sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+            sudo chmod +x /usr/local/bin/repo 2>/dev/null || true
+          fi
+          repo --version
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1 --no-clone-bundle || \
+            repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1
+          mkdir -p "$WORK/.repo/local_manifests"
+          cp -v "$GITHUB_WORKSPACE/cfg/local_manifests/"*.xml "$WORK/.repo/local_manifests/" || true
+          echo "===== 已启用的附加清单 ====="
+          ls -la "$WORK/.repo/local_manifests"
+          echo "===== repo sync 开始 $(date -u) ====="
+          repo sync -c -j4 --no-tags --no-clone-bundle --force-sync
+          echo "===== sync 完成 $(date -u) ====="
+          df -h "$WORK"
+          du -sh "$WORK" 2>/dev/null || true
+
+      - name: 第 3 步 打印构建系统最终解析出的包清单（不编译任何模块）
+        run: |
+          cd "$WORK"
+          P="$GITHUB_WORKSPACE/out_probe"
+          OUT="$P/构建变量.txt"
+          echo "===== 变量解析开始 $(date -u) ====="
+          (
+            source build/envsetup.sh >/dev/null 2>&1
+            lunch "$LUNCH_TARGET" >/dev/null 2>&1
+            for v in TARGET_PRODUCT TARGET_BUILD_VARIANT TARGET_ARCH TARGET_2ND_ARCH \
+                     TARGET_ARCH_VARIANT TARGET_CPU_VARIANT WITH_DEXPREOPT \
+                     PRODUCT_PACKAGES \
+                     BOARD_SYSTEMIMAGE_PARTITION_SIZE BOARD_CACHEIMAGE_PARTITION_SIZE \
+                     BOARD_USERDATAIMAGE_PARTITION_SIZE BOARD_BOOTIMAGE_PARTITION_SIZE \
+                     BOARD_VENDORIMAGE_PARTITION_SIZE BOARD_FLASH_BLOCK_SIZE; do
+              echo "===== $v ====="
+              get_build_var "$v" 2>&1 || echo "(取不到)"
+            done
+          ) > "$OUT" 2>&1 || true
+          echo "===== 变量解析结束 $(date -u) ====="
+          grep -A2 '^===== ' "$OUT" | grep -v '^===== PRODUCT_PACKAGES =====$' | head -100 || true
+
+          PKGS="$P/包清单.txt"
+          awk '/^===== PRODUCT_PACKAGES =====$/{f=1;next} /^===== /{f=0} f' "$OUT" \
+            | tr ' \t' '\n\n' | sed '/^$/d' | sort -u > "$PKGS" || true
+          echo "===== 包数量：$(wc -l < "$PKGS") ====="
+          echo "===== 包清单前 120 行 ====="
+          head -120 "$PKGS" || true
+          echo "===== 关键字计数（用于判断哪些确定用不到）====="
+          for k in qca ath10k marvell sd8897 9377 bluetooth test benchmark demo sample \
+                   tv hdmi camera gspca ddr_window br_netfilter; do
+            printf '%-14s %s\n' "$k" "$(grep -ci "$k" "$PKGS" || true)"
+          done
+
+          {
+            echo "## M16S 诊断结果"
+            echo "包数量：**$(wc -l < "$PKGS")**"
+            echo "### 挂载布局（设备号相同 = out 压在根盘上）"
+            echo '```'
+            sed -n '/===== 设备号/,/===== lsblk/p' "$P/挂载布局.txt" | head -10
+            echo '```'
+            echo "### 构建变量"
+            echo '```'
+            grep -A2 '^===== ' "$OUT" | grep -v '^===== PRODUCT_PACKAGES =====$' | head -60
+            echo '```'
+            echo "### 包清单前 120 行"
+            echo '```'
+            head -120 "$PKGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: 第 4 步 正常收工并上传结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m16s-probe-result
+          path: out_probe/
+          retention-days: 7
+
+      - name: 完成
+        run: echo "诊断完成：全程未编译、未调用 ninja、未打包；流程正常结束，日志与产物完整。"
