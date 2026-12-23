@@ -20,58 +20,96 @@ jobs:
         with:
           path: cfg
 
-      - name: 第 1 步 挂载布局（1 分钟，不依赖源码）
+      - name: 第 1 步 授权临时盘 + 挂载布局（1 分钟，不依赖源码）
+        shell: bash
         run: |
-          mkdir -p "$WORK" "$GITHUB_WORKSPACE/out_probe"
+          set +e
+          set +o pipefail
+          # 诊断容错：任何命令失败只记录成结果，不让流程变红、保证日志和产物完整
+          sudo mkdir -p "$WORK"
+          sudo chown -R "$(id -u):$(id -g)" "$WORK"
+          mkdir -p "$GITHUB_WORKSPACE/out_probe"
           P="$GITHUB_WORKSPACE/out_probe"
           {
+            echo "===== 当前用户 ====="
+            id
+            echo "===== 权限确认（应归 runner 用户）====="
+            ls -ld /mnt "$WORK"
+            echo "===== 写入测试 ====="
+            touch "$WORK/.probe_write_test" && echo "OK 写入成功" || echo "失败 仍不可写"
+            rm -f "$WORK/.probe_write_test"
             echo "===== 机器 ====="
             . /etc/os-release; echo "$PRETTY_NAME"
             echo "nproc=$(nproc)"
             free -h
             echo "===== 设备号（数字相同即同一块盘）====="
-            stat -c '%d %n' / /mnt "$WORK" 2>&1 || true
+            stat -c '%d %n' / /mnt "$WORK" 2>&1
             echo "===== lsblk ====="
-            lsblk -f 2>&1 || true
+            lsblk -f 2>&1
             echo "===== mount 关键行 ====="
-            mount | grep -E ' / |/mnt|/dev/root|overlay' || true
+            mount | grep -E ' / |/mnt|/dev/root|overlay'
             echo "===== df ====="
             df -h
             echo "===== 同一路径的 df ====="
-            df -h / /mnt "$WORK" 2>&1 || true
+            df -h / /mnt "$WORK" 2>&1
             echo "===== /mnt 现有内容 ====="
-            du -sh /mnt "$WORK" 2>/dev/null || true
-            ls -la /mnt 2>&1 | head -30 || true
+            du -sh /mnt "$WORK" 2>/dev/null
+            ls -la /mnt 2>&1 | head -30
           } | tee "$P/挂载布局.txt"
           cat "$P/挂载布局.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 第 2 步 拉源码（不编译、不下编译器）
+        shell: bash
         run: |
-          set -e
+          set +e
+          set +o pipefail
+          P="$GITHUB_WORKSPACE/out_probe"
+          LOG="$P/拉源码记录.txt"
+          : > "$LOG"
           git config --global user.email "probe@local"
           git config --global user.name "probe"
           cd "$WORK"
           if ! command -v repo >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq repo || \
-              sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-            sudo chmod +x /usr/local/bin/repo 2>/dev/null || true
+            sudo apt-get update -qq >>"$LOG" 2>&1
+            sudo apt-get install -y -qq repo >>"$LOG" 2>&1
+            if ! command -v repo >/dev/null 2>&1; then
+              sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo >>"$LOG" 2>&1
+              sudo chmod +x /usr/local/bin/repo
+            fi
           fi
-          repo --version
-          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1 --no-clone-bundle || \
-            repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1
+          echo "===== repo 版本 =====" | tee -a "$LOG"
+          repo --version 2>&1 | tee -a "$LOG"
+          echo "===== repo init 开始 $(date -u) =====" | tee -a "$LOG"
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1 --no-clone-bundle >>"$LOG" 2>&1
+          if [ ! -d "$WORK/.repo/manifests" ]; then
+            echo "depth=1 失败，退回不带 depth" | tee -a "$LOG"
+            repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" >>"$LOG" 2>&1
+          fi
           mkdir -p "$WORK/.repo/local_manifests"
-          cp -v "$GITHUB_WORKSPACE/cfg/local_manifests/"*.xml "$WORK/.repo/local_manifests/" || true
-          echo "===== 已启用的附加清单 ====="
-          ls -la "$WORK/.repo/local_manifests"
-          echo "===== repo sync 开始 $(date -u) ====="
-          repo sync -c -j4 --no-tags --no-clone-bundle --force-sync
-          echo "===== sync 完成 $(date -u) ====="
-          df -h "$WORK"
-          du -sh "$WORK" 2>/dev/null || true
+          cp -v "$GITHUB_WORKSPACE/cfg/local_manifests/"*.xml "$WORK/.repo/local_manifests/" >>"$LOG" 2>&1
+          echo "===== 已启用的附加清单 =====" | tee -a "$LOG"
+          ls -la "$WORK/.repo/local_manifests" >>"$LOG" 2>&1
+          echo "===== repo sync 开始 $(date -u) =====" | tee -a "$LOG"
+          repo sync -c -j4 --no-tags --no-clone-bundle --force-sync >>"$LOG" 2>&1
+          echo "SYNC_EXIT=$?" | tee -a "$LOG"
+          echo "===== sync 结束 $(date -u) =====" | tee -a "$LOG"
+          df -h "$WORK" >>"$LOG" 2>&1
+          du -sh "$WORK" 2>/dev/null >>"$LOG"
+          echo "===== 拉源码结果 ====="
+          if [ -d "$WORK/build/make" ]; then
+            echo "OK 源码树到位，可以继续解析包清单"
+          else
+            echo "警告：源码树没到位，包清单会是空的；看 拉源码记录.txt 里的 SYNC_EXIT 和报错"
+            tail -40 "$LOG"
+          fi
+          echo "===== 拉源码记录尾部 ====="
+          tail -30 "$LOG"
 
       - name: 第 3 步 打印构建系统最终解析出的包清单（不编译任何模块）
+        shell: bash
         run: |
+          set +e
+          set +o pipefail
           cd "$WORK"
           P="$GITHUB_WORKSPACE/out_probe"
           OUT="$P/构建变量.txt"
@@ -86,22 +124,22 @@ jobs:
                      BOARD_USERDATAIMAGE_PARTITION_SIZE BOARD_BOOTIMAGE_PARTITION_SIZE \
                      BOARD_VENDORIMAGE_PARTITION_SIZE BOARD_FLASH_BLOCK_SIZE; do
               echo "===== $v ====="
-              get_build_var "$v" 2>&1 || echo "(取不到)"
+              get_build_var "$v" 2>&1
             done
-          ) > "$OUT" 2>&1 || true
+          ) > "$OUT" 2>&1
           echo "===== 变量解析结束 $(date -u) ====="
-          grep -A2 '^===== ' "$OUT" | grep -v '^===== PRODUCT_PACKAGES =====$' | head -100 || true
+          grep -A2 '^===== ' "$OUT" | grep -v '^===== PRODUCT_PACKAGES =====$' | head -100
 
           PKGS="$P/包清单.txt"
           awk '/^===== PRODUCT_PACKAGES =====$/{f=1;next} /^===== /{f=0} f' "$OUT" \
-            | tr ' \t' '\n\n' | sed '/^$/d' | sort -u > "$PKGS" || true
+            | tr ' \t' '\n\n' | sed '/^$/d' | sort -u > "$PKGS"
           echo "===== 包数量：$(wc -l < "$PKGS") ====="
           echo "===== 包清单前 120 行 ====="
-          head -120 "$PKGS" || true
-          echo "===== 关键字计数（用于判断哪些确定用不到）====="
+          head -120 "$PKGS"
+          echo "===== 关键字计数（只做统计，不代表要删）====="
           for k in qca ath10k marvell sd8897 9377 bluetooth test benchmark demo sample \
-                   tv hdmi camera gspca ddr_window br_netfilter; do
-            printf '%-14s %s\n' "$k" "$(grep -ci "$k" "$PKGS" || true)"
+                   tv hdmi camera gspca; do
+            printf '%-14s %s\n' "$k" "$(grep -ci "$k" "$PKGS")"
           done
 
           {
@@ -109,7 +147,7 @@ jobs:
             echo "包数量：**$(wc -l < "$PKGS")**"
             echo "### 挂载布局（设备号相同 = out 压在根盘上）"
             echo '```'
-            sed -n '/===== 设备号/,/===== lsblk/p' "$P/挂载布局.txt" | head -10
+            sed -n '/===== 写入测试/,/===== lsblk/p' "$P/挂载布局.txt" | head -20
             echo '```'
             echo "### 构建变量"
             echo '```'
@@ -119,7 +157,7 @@ jobs:
             echo '```'
             head -120 "$PKGS"
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 第 4 步 正常收工并上传结果
         if: always()
@@ -128,6 +166,12 @@ jobs:
           name: m16s-probe-result
           path: out_probe/
           retention-days: 7
+          if-no-files-found: warn
 
       - name: 完成
-        run: echo "诊断完成：全程未编译、未调用 ninja、未打包；流程正常结束，日志与产物完整。"
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          echo "诊断流程结束：全程未编译、未调用 ninja、未打包。"
+          echo "结果在 Summary 和 Artifact m16s-probe-result 里；流程正常收工，日志与产物完整。"
