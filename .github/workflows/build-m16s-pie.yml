@@ -39,14 +39,22 @@
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 # ============================================================
 #
-# 第 22 版（新增，只动编译步骤与新增两个失败步骤）：
-#   上一次跑到 86% 无任何编译错误就断了，属于跑机器资源被掐，不是代码问题。
-#   1. 受控并发：不再用 make -j"$(nproc)" 全核跑，按可用内存算槽位并封顶 3。
-#   2. 编译输出 tee 到临时盘 build.log；后台每分钟采样内存/磁盘到 res.log。
-#   3. 失败时自动生成几十 KB 的 m16s-fail-summary.txt 并上传为 artifact，
-#      内含资源快照、末 200 行日志、关键错误行、最后进度、资源曲线、起止时间。
-#      → 以后不依赖网页「下载日志归档」（曾出过 22 字节空包）、不用令牌、不用抓错命令。
-#   4. 编译前打印资源基线，编译前后有 UTC 时间，可直接分辨是否 6 小时超时。
+# 第 23 版（核过 build/make、build/soong 源码后改，只动缓存 key 与编译步骤）：
+#   查实 22 版及以前的三个「写了但没落地」：
+#     a) core/main.mk:21 用 makeparallel --ninja 转交 soong_ui.bash --make-mode，
+#        只传目标名不传 -j；ui/build/config.go:61 默认 parallel = NumCPU()+2；
+#        同文件 :107 主动 Unset("MAKEFLAGS")，make -j 对 ninja 完全无效。
+#        → 改为直接调 soong_ui.bash --make-mode -j2 otapackage，
+#          -j 由 config.go 的 parseArgs 解析，ninja 与 kati 一起真正降到 2。
+#     b) 命令行上的 WITH_DEXPREOPT=false / SKIP_ABI_CHECKS=true 不进 MAKECMDGOALS、
+#        也不导出到子进程；第 21 版改源码文件才真正生效。此版不再靠命令行传参。
+#     c) 缓存 key 带 run_id 永远不精确命中，且 runner 被 Killed 时 post 不调度，
+#        20 多轮全是「从零编到 86% 被掐」。此版 key 固定，压住并发后 post 能正常保存，
+#        下一轮才真正接着上轮跑。
+#   留痕改成：后台每分钟把 UTC 时间 / 内存 / 磁盘直接 echo 进日志流（服务端即时留存），
+#   不再有「失败之后」的步骤——runner 被掐时那些步骤根本不会被调度。
+#   删掉 22 版的 tee build.log 与 res.log（上轮已 132G/146G，不再给磁盘加一刀），
+#   同时删掉「失败摘要」「上传失败摘要」两步（前提不成立，等于没写）。
 #
 # 第 21 版及以前全部成果保留。
 # ============================================================
@@ -413,7 +421,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /mnt/work/.ccache
-          key: m16s-ccache-${{ github.run_id }}
+          # 第 23 版：key 固定，不再绑 run_id（run_id 每轮都变 = 永远不命中）
+          key: m16s-ccache-v1
           restore-keys: |
             m16s-ccache-
 
@@ -695,32 +704,32 @@ jobs:
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
 
-          # ---- 第 22 版：受控并发（上次 86% 无编译错误被掐，疑为全核并发打爆内存）----
-          NPROC=$(nproc)
-          MEM_KB=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
-          MEM_GB=$(( MEM_KB / 1024 / 1024 ))
-          J=$NPROC
-          [ "$J" -gt 3 ] && J=3
-          SLOTS=$(( MEM_GB / 4 ))
-          [ "$SLOTS" -lt "$J" ] && J=$SLOTS
-          [ "$J" -lt 1 ] && J=1
-          echo "===== 第 22 版资源基线 ====="
-          echo "nproc=$NPROC  MemAvailable=${MEM_GB}G  采用并发 J=$J"
+          # ---- 第 23 版：并行度压到真正生效的入口 ----
+          # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
+          # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
+          # 直接调 soong_ui.bash，-j2 由 config.go 的 parseArgs 解析，ninja 与 kati 一起降到 2。
+          echo "===== 第 23 版编译前短反馈 ====="
+          echo "调用：build/soong/soong_ui.bash --make-mode -j2 otapackage"
+          echo "恢复到的编译缓存："
+          du -sh "$CCACHE_DIR" 2>/dev/null || echo "（本轮没有可恢复的缓存）"
+          ccache -s | head -6
+          echo "----- 资源基线 -----"
           free -h
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
-          # 后台每分钟采样内存/磁盘，失败时能从曲线看出是不是慢慢耗光
+          # 心跳直接 echo 进日志流：服务端即时留存，runner 被掐也不丢。
+          # 不再写临时盘（上轮 132G/146G），也不再有「失败之后」才执行的步骤。
           ( while true; do
-              echo "$(date -u +%T) mem_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo) disk_kb=$(df -P "$WORK" | tail -1 | awk '{print $4}')"
+              echo "===== M16S 心跳 $(date -u '+%F %T') ====="
+              echo "MemAvailable_kB=$(awk '/MemAvailable/{print $2}' /proc/meminfo) DiskAvail_kB=$(df -P "$WORK" | tail -1 | awk '{print $4}')"
+              free -h | sed -n '2p'
               sleep 60
-            done > "$WORK/res.log" 2>&1 ) &
+            done ) &
           MON=$!
           trap 'kill $MON 2>/dev/null || true' EXIT
 
-          # tee 留一份在临时盘，失败摘要步骤才能读到「日志最后 200 行」
-          set -o pipefail
-          make -j"$J" WITH_DEXPREOPT=false SKIP_ABI_CHECKS=true otapackage 2>&1 | tee "$WORK/build.log"
+          bash build/soong/soong_ui.bash --make-mode -j2 otapackage
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
           test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
           echo "成品大小（字节）："
@@ -730,43 +739,6 @@ jobs:
           date -u '+编译结束(UTC) %F %T'
           free -h
           df -h "$WORK"
-
-      # ---- 第 22 版：失败时生成小摘要并上传（替代抽风的日志归档）----
-      - name: 失败摘要（小文件，不依赖日志归档）
-        if: failure() || cancelled()
-        run: |
-          cd "$WORK"
-          S="$WORK/m16s-fail-summary.txt"
-          {
-            echo "===== M16S 失败摘要（第 22 版）====="
-            date -u '+结束(UTC) %F %T'
-            echo
-            echo "----- 资源快照 -----"
-            free -h
-            df -h "$WORK"
-            echo
-            echo "----- 资源采样曲线（末 40 行：时间 / 可用内存 kB / 剩余磁盘 kB）-----"
-            tail -n 40 res.log 2>/dev/null || echo "（没有采样记录，说明停在编译之前）"
-            echo
-            echo "----- 编译日志最后 200 行 -----"
-            tail -n 200 build.log 2>/dev/null || echo "（没有 build.log，说明停在编译之前）"
-            echo
-            echo "----- 关键错误行（末 50 条）-----"
-            grep -nEi 'FAILED:|ninja:? (failed|stopped)|error:|fatal error|make(\[[0-9]+\])?: \*\*\*|cannot open|No space left|Killed|OOM|out of memory|cannot allocate|仍然缺失|没补齐|没落地|没找到|停在编译之前|exit (code|status) [1-9]' build.log 2>/dev/null | tail -n 50
-            echo
-            echo "----- 最后一次编译进度 -----"
-            grep -Eo '\[[[:space:]]*[0-9]+%[[:space:]]+[0-9]+/[0-9]+\]' build.log 2>/dev/null | tail -n 3
-          } > "$S" 2>&1
-          echo "摘要大小：$(stat -c%s "$S") 字节"
-          tail -n 60 "$S"
-
-      - name: 上传失败摘要
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: m16s-fail-summary
-          path: ${{ env.WORK }}/m16s-fail-summary.txt
-          if-no-files-found: warn
 
       # ---- 第 9 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
