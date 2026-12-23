@@ -58,6 +58,30 @@
 #
 # 第 21 版及以前全部成果保留。
 # ============================================================
+#
+# 第 24 版（针对「runner 被整个抹掉」这个死法，只改编译步骤与草稿步骤条件）：
+#   诊断实测：机器 4 核 / 15G 内存 / 3G swap；只有一块盘（/、/mnt、/mnt/work
+#   设备号全是 2049）；编译前可用 86G，跑到 91% 时还剩 14G，从未提示
+#   No space left on device。磁盘写满会有明确报错和 ninja FAILED 行，
+#   我们没有；后续步骤全空心、post 不调度、归档 22 字节 = job 整体被抹掉。
+#   → 排除磁盘与编译错误；-j3 改 -j2 只把死点从 86% 推到 91% = 峰值被推迟。
+#
+#   本版核心机关：让 job 在被抹掉之前「主动正常收工」。
+#     1. 编译命令包 timeout -k 30 -s INT 9000（2.5 小时，早于最早一次 3 小时死点），
+#        到点给 ninja 发中断让它优雅停，命令用 || true 正常返回，步骤不红；
+#        job 正常收尾 → actions/cache 的 post 终于调度 → 这一轮编过的 ccache 存下来。
+#        之前所有「存缓存 / 失败摘要」都挂在 job 正常收尾上，而它从没发生。
+#     2. 删掉心跳（不写盘也不再需要），不写 build.log / res.log，不给磁盘加负担。
+#     3. 缓存 key 固定 m16s-ccache-v1；同 key 不可覆盖，第一轮存下后稳定复用。
+#     4. 下一轮（同一文件、同一按钮，点第二次）编译前恢复那份 ccache，
+#        大量 C/C++ 节点直接命中、clang 进程不启动，内存峰值一起降，
+#        在 15G 内走到 otapackage 出包。注意：不是接 91% 继续，
+#        新机器从 0% 重跑，out/ 与 ninja 状态不跨轮。
+#     5. 没出包就跳过草稿步骤（预热轮），出了包才上传。
+#
+#   两轮顺序见配套说明文件；第二轮若仍在同一处被抹掉，即为免费 runner 硬上限，
+#   不再跑第三轮。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -718,32 +742,39 @@ jobs:
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
-          # 心跳直接 echo 进日志流：服务端即时留存，runner 被掐也不丢。
-          # 不再写临时盘（上轮 132G/146G），也不再有「失败之后」才执行的步骤。
-          ( while true; do
-              echo "===== M16S 心跳 $(date -u '+%F %T') ====="
-              echo "MemAvailable_kB=$(awk '/MemAvailable/{print $2}' /proc/meminfo) DiskAvail_kB=$(df -P "$WORK" | tail -1 | awk '{print $4}')"
-              free -h | sed -n '2p'
-              sleep 60
-            done ) &
-          MON=$!
-          trap 'kill $MON 2>/dev/null || true' EXIT
+          # ---- 第 24 版：主动收工，换 job 正常结尾（post 才存得了缓存）----
+          # 2.5h = 9000s，早于最早一次 3 小时的死点；远小于 360 分钟硬上限。
+          # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
+          echo "===== 第 24 版编译预算：9000 秒（2.5 小时）====="
+          date -u '+预算开始(UTC) %F %T'
+          timeout -k 30 -s INT 9000 bash build/soong/soong_ui.bash --make-mode -j2 otapackage || true
+          echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
+          date -u '+命令返回(UTC) %F %T'
 
-          bash build/soong/soong_ui.bash --make-mode -j2 otapackage
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
-          test -f "$IMG" || { echo "没找到成品 $IMG"; exit 1; }
-          echo "成品大小（字节）："
-          stat -c%s "$IMG"
-          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          if [ -f "$IMG" ]; then
+            echo "===== 本轮结论：已出包 ====="
+            echo "成品大小（字节）："
+            stat -c%s "$IMG"
+            echo "IMG=$IMG" >> "$GITHUB_ENV"
+          else
+            echo "===== 本轮结论：预热轮（未出包）====="
+            echo "预算内没走到 otapackage；本轮编过的结果会在任务收尾时存进缓存。"
+            echo "下一轮恢复这份缓存重跑，内存峰值会降下来。"
+          fi
+          echo "===== ccache 收尾统计 ====="
           ccache -s
-          date -u '+编译结束(UTC) %F %T'
+          echo "===== 资源收尾 ====="
           free -h
           df -h "$WORK"
+          echo "===== 任务正常收工，post 将保存编译缓存 ====="
 
       # ---- 第 9 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
       # 草稿：挂在「发行」位置，但只有有写权限的人（你）能看到和下载
       - name: 成品放入草稿发行版（仅自己可下载）
+        # 第 24 版：预热轮没有成品，跳过，避免空路径把步骤染红
+        if: env.IMG != ''
         env:
           # GITHUB_TOKEN = 网站自动发的临时通行证，不用自己申请
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
