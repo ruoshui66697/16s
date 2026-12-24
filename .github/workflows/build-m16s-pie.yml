@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 21 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 20 版）
+# M16S 安卓 9 云编译流程 · 第 25 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 24 版）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -82,6 +82,37 @@
 #   两轮顺序见配套说明文件；第二轮若仍在同一处被抹掉，即为免费 runner 硬上限，
 #   不再跑第三轮。
 # ============================================================
+#
+# 第 25 版（只改四处：预算、ccache 配置、缓存 key、编译前短反馈）：
+#   第 24 版两轮实测（同一文件、同一按钮点两次）：
+#     第一轮 2.5h → 68% (45649/66468)，Hits 0 / 22557，Cache size 0.94G，正常收工；
+#     第二轮 2.5h → 65% (43433/66468)，Hits 0 / 43206，Cache size 仍是 0.94G，正常收工。
+#   两轮都正常收工 → post 存下缓存 → 日志与归档完整。20 多轮缺的闭环已稳定复现。
+#   资源收尾：内存可用 13~14G、磁盘剩 30~38G，从未见底；磁盘不是死因进一步坐实。
+#
+#   查实的毛病不是「没存缓存」，也不是「构建系统不吃 ccache」：
+#     Misses 在涨（22557 → 43206），说明编译器一直在查 ccache，只是**一次都没命中**。
+#     每轮是全新虚拟机，四套 /opt/toolchains 重新下载解压、源码树重新 checkout，
+#     编译器二进制的 mtime 就是当轮时间；ccache 默认按编译器 mtime+size 算哈希，
+#     编译器一变所有键全废 → 全 miss。Cache size 两轮一模一样也印证：恢复了但没认成同一套。
+#
+#   本版四处改动：
+#     1. 预算 9000s → 12600s（3h30；3h47=13620s 是最近一次被掐点，留约 17 分钟
+#        给优雅停、ccache 统计、post 存缓存与收尾）。不取 5h：那已越过所有已知死点。
+#     2. ccache 配置写到 $CCACHE_DIR 之外的 CCACHE_CONFIGPATH，每轮重写、内容一致，
+#        不会被 actions/cache 恢复出来的目录覆盖掉：
+#          compiler_check = content  → 按编译器内容算哈希，不再看 mtime（跨轮命中的关键）
+#          base_dir = /mnt/work      → 归一化绝对路径
+#          hash_dir = false          → 去掉编译目录路径带来的差异
+#     3. 缓存 key 按轮次换：m16s-ccache-v2-${{ github.run_number }}，
+#        restore-keys 用前缀恢复最近创建的一份（含 v1 兜底），
+#        每轮 post 存新 key，成果逐轮累积；不再「精确命中后不回存、只复用第一份」。
+#     4. 编译前几分钟出判据，不对立刻停，不再拿三小时赌：
+#        打印 ccache -p 关键项 + 恢复到的缓存大小 + 工具链 mtime；
+#        再用同一条最小编译命令跑两遍做命中自测，第二遍必须命中，否则 exit 1。
+#
+#   第 24 版及以前全部成果保留；心跳、build.log/res.log、失败摘要仍不复活。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -102,6 +133,8 @@ env:
   WORK: /mnt/work
   # ccache = 编译缓存，重复跑时能接着上次的进度，省时间
   CCACHE_DIR: /mnt/work/.ccache
+  # 第 25 版：配置文件放在缓存目录之外，避免被恢复出来的缓存覆盖
+  CCACHE_CONFIGPATH: /mnt/work/.ccache-conf/ccache.conf
   # 我们自己的仓库地址（只是清单来源，里面没有别人的源码）
   MANIFEST_URL: https://github.com/ruoshui66697/16s.git
   MANIFEST_BRANCH: main
@@ -208,8 +241,20 @@ jobs:
           # 拉源码时 git 会要个身份，随便填一个不影响
           git config --global user.email "builder@local"
           git config --global user.name "builder"
+          # ---- 第 25 版：让 ccache 的哈希跨轮稳定 ----
+          # 配置写在 $CCACHE_DIR 之外，每轮重写且内容一致，不会被恢复的缓存覆盖。
+          # compiler_check=content 是关键：编译器按内容算哈希，不再看每轮都变的 mtime。
+          mkdir -p /mnt/work/.ccache-conf "$CCACHE_DIR"
+          printf '%s\n' \
+            'compiler_check = content' \
+            'base_dir = /mnt/work' \
+            'hash_dir = false' \
+            'max_size = 8G' > "$CCACHE_CONFIGPATH"
+          cat "$CCACHE_CONFIGPATH"
           # 打开编译缓存，上限设小一点，别把缓存格子撑爆
           ccache -M 8G
+          echo "===== 第 25 版 ccache 生效配置 ====="
+          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
           ccache -s
           # 第 15 版：32 位 ARM 编译器单独再装一次并当场验，
           # 它是第四套写死位置的最后一层兜底，不能只靠主名单
@@ -445,10 +490,32 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /mnt/work/.ccache
-          # 第 23 版：key 固定，不再绑 run_id（run_id 每轮都变 = 永远不命中）
-          key: m16s-ccache-v1
+          # 第 25 版：key 按轮次换，每轮 post 都能存一份新的；
+          # restore-keys 前缀由 GitHub 恢复到最近创建的那份，成果逐轮累积。
+          # 末行 v1 兜底：第 24 版固定 key 存下的 0.94G 不浪费。
+          key: m16s-ccache-v2-${{ github.run_number }}
           restore-keys: |
-            m16s-ccache-
+            m16s-ccache-v2-
+            m16s-ccache-v1
+
+      # ---- 第 4.5 步（第 25 版新增）：恢复缓存之后再落一次 ccache 配置 ----
+      # actions/cache 恢复的是 /mnt/work/.ccache 整个目录，若它有 ccache.conf 会覆盖之前写的。
+      # 这里在恢复完成后重写一份，保证无论 ccache 读 CCACHE_CONFIGPATH 还是默认
+      # $CCACHE_DIR/ccache.conf，拿到的都是同一套跨轮稳定配置。
+      - name: 应用 ccache 跨轮命中配置
+        run: |
+          mkdir -p /mnt/work/.ccache-conf "$CCACHE_DIR"
+          printf '%s\n' \
+            'compiler_check = content' \
+            'base_dir = /mnt/work' \
+            'hash_dir = false' \
+            'max_size = 8G' > "$CCACHE_CONFIGPATH"
+          cp "$CCACHE_CONFIGPATH" "$CCACHE_DIR/ccache.conf"
+          echo "===== 恢复后实际生效的 ccache 配置 ====="
+          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
+          echo "===== 恢复到的缓存 ====="
+          du -sh "$CCACHE_DIR" 2>/dev/null || echo "（本轮没有可恢复的缓存）"
+          ccache -s | head -6
 
       # ---- 第 5 步：按清单拉源码 ----
       # 关键：清单里写的下载地址是各上游原地址，
@@ -732,22 +799,62 @@ jobs:
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
           # 直接调 soong_ui.bash，-j2 由 config.go 的 parseArgs 解析，ninja 与 kati 一起降到 2。
-          echo "===== 第 23 版编译前短反馈 ====="
+          echo "===== 第 25 版编译前短反馈（不对就在几分钟内停）====="
           echo "调用：build/soong/soong_ui.bash --make-mode -j2 otapackage"
+          echo "----- ccache 生效配置（关键项）-----"
+          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
           echo "恢复到的编译缓存："
           du -sh "$CCACHE_DIR" 2>/dev/null || echo "（本轮没有可恢复的缓存）"
           ccache -s | head -6
+          echo "----- 编译器 mtime（每轮都会变，content 检查正是为此）-----"
+          for f in \
+            /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc \
+            /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc \
+            /opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc \
+            /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc; do
+            stat -c '%y  %n' "$(readlink -f "$f")" 2>/dev/null || true
+          done
+
+          # 硬验配置：没生效就立刻停，不再花三小时赌
+          bad=0
+          for kv in 'compiler_check = content' 'base_dir = /mnt/work' 'hash_dir = false'; do
+            if grep -qF "$kv" "$CCACHE_CONFIGPATH"; then echo "OK   $kv"
+            else echo "错误：ccache 配置没落地 → $kv"; bad=1; fi
+          done
+          if [ "$bad" != 0 ]; then
+            echo "ccache 跨轮命中配置没落地，停在编译之前"
+            exit 1
+          fi
+
+          # 命中自测：同一条命令跑两遍，第二遍必须命中
+          # 验证的是「哈希在本轮配置下稳定可复用」，不是模拟 soong 的 clang
+          echo "----- ccache 命中自测（编译前几秒）-----"
+          printf 'int main(void){return 0;}\n' > /tmp/m16s_ccache_probe.c
+          rm -f /tmp/m16s_ccache_probe.o
+          ccache -z >/dev/null 2>&1 || true
+          ccache gcc -c /tmp/m16s_ccache_probe.c -o /tmp/m16s_ccache_probe.o
+          rm -f /tmp/m16s_ccache_probe.o
+          ccache gcc -c /tmp/m16s_ccache_probe.c -o /tmp/m16s_ccache_probe.o
+          hits=$(ccache -s | awk '/Hits:/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+          echo "自测命中数：$hits（应为 1）"
+          if [ "$hits" != "1" ]; then
+            echo "ccache 自测没命中，说明哈希不稳定，停在编译之前"
+            exit 1
+          fi
+          echo "OK   ccache 配置生效且可命中"
           echo "----- 资源基线 -----"
           free -h
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
-          # ---- 第 24 版：主动收工，换 job 正常结尾（post 才存得了缓存）----
-          # 2.5h = 9000s，早于最早一次 3 小时的死点；远小于 360 分钟硬上限。
+          # ---- 第 25 版：预算 3h30 = 12600s ----
+          # 已知被掐点：3h / 3h47 / 4h26；3h47 = 13620s，12600s 比它早约 17 分钟，
+          # 留出的余量给优雅停、ccache 统计、post 存缓存与收尾。远小于 360 分钟硬上限。
+          # 不取 5h：那已越过所有已知死点，等于把预算放进「必被回收」的区间。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 24 版编译预算：9000 秒（2.5 小时）====="
+          echo "===== 第 25 版编译预算：12600 秒（3 小时 30 分）====="
           date -u '+预算开始(UTC) %F %T'
-          timeout -k 30 -s INT 9000 bash build/soong/soong_ui.bash --make-mode -j2 otapackage || true
+          timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j2 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
           date -u '+命令返回(UTC) %F %T'
 
@@ -760,7 +867,8 @@ jobs:
           else
             echo "===== 本轮结论：预热轮（未出包）====="
             echo "预算内没走到 otapackage；本轮编过的结果会在任务收尾时存进缓存。"
-            echo "下一轮恢复这份缓存重跑，内存峰值会降下来。"
+            echo "下一轮恢复最近一份缓存从 0% 重跑；命中的 C/C++ 节点 clang 不启动，"
+            echo "同样预算内推进更远、内存峰值更低。注意：out/ 与 ninja 状态不跨轮。"
           fi
           echo "===== ccache 收尾统计 ====="
           ccache -s
