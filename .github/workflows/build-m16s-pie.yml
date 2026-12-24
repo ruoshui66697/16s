@@ -113,6 +113,35 @@
 #
 #   第 24 版及以前全部成果保留；心跳、build.log/res.log、失败摘要仍不复活。
 # ============================================================
+#
+# 第 26 版（只做一件事：把 ccache 全套删掉，预算与 -j 都不动）：
+#   第 25 版两轮实测（同一文件、同一按钮，3h30 = 12600s、-j2）：
+#     73% (49162/66468) → 97% (64790/66468)，差 1678 个任务没走到 otapackage；
+#     两次都是「预热轮（未出包）」、预算到点优雅停、全绿勾正常收工、日志与归档完整。
+#   但按上轮约定判，ccache 这条路已经判死：
+#     73% 轮：Hits 1 / 25833（那 1 个是编译前自测），Misses 25832，Cache size 0.94G；
+#     97% 轮：Hits 1 / 31396（仍是自测），Misses 31395，Cache size 0.91G。
+#     compiler_check=content + base_dir + hash_dir=false + 按轮次新 key 全部落地，
+#     跨轮真实命中依然是 0。73%→97% 不是缓存的功劳：那轮 /boot/efi 挂在
+#     /dev/nvme0n1p15（上轮是 /dev/sda15），换了 NVMe 宿主的 runner，I/O 快一大截。
+#     反而缓存是净亏：31395 次 miss 每次哈希查表 + 写盘，0.91G 缓存、
+#     post 还上传 198528652 字节，一个编译节点都没省。
+#   另记一条新硬约束：97% 收尾时 /dev/root 146G 141G 4.8G 97% /，
+#   第一次逼近满盘（前几轮剩 14G / 30G）；内存 14G 可用、swap 基本没动，不是瓶颈。
+#   最后 otapackage 要写约 1.6G 包 + 中间文件，4.8G 余量是紧的。
+#
+#   本版删除（全部）：
+#     env 的 CCACHE_DIR / CCACHE_CONFIGPATH、apt 名单里的 ccache、
+#     第 2 步的 ccache 配置段、第 4 步 actions/cache 恢复、第 4.5 步应用配置、
+#     编译步骤的 export USE_CCACHE=1、编译前短反馈里的配置硬验/命中自测/缓存大小/
+#     编译器 mtime、ccache 收尾统计、收尾步骤的 ccache -s、总预检里的 ccache 命令项。
+#   本版保留（一个都不动）：
+#     预算 12600s（3h30，早于 3h47 被掐点约 17 分钟）、-j2、
+#     timeout -k 30 -s INT 优雅停 + || true、update.img 判定、草稿步骤、
+#     编译前资源基线、资源收尾、6 小时作业上限、手动按钮、草稿发行版。
+#   预热轮文案改成中性：不再说「结果会存进缓存」，因为本版确实不存。
+#   心跳、build.log/res.log、失败摘要仍不复活；不再有任何 post 存缓存动作。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -131,10 +160,7 @@ permissions:
 env:
   # 工作目录放在临时盘上，尽量多腾空间（根目录默认空间太小）
   WORK: /mnt/work
-  # ccache = 编译缓存，重复跑时能接着上次的进度，省时间
-  CCACHE_DIR: /mnt/work/.ccache
-  # 第 25 版：配置文件放在缓存目录之外，避免被恢复出来的缓存覆盖
-  CCACHE_CONFIGPATH: /mnt/work/.ccache-conf/ccache.conf
+  # 第 26 版：不再使用 ccache（跨轮真实命中实测为 0，纯开销），无缓存相关变量
   # 我们自己的仓库地址（只是清单来源，里面没有别人的源码）
   MANIFEST_URL: https://github.com/ruoshui66697/16s.git
   MANIFEST_BRANCH: main
@@ -182,7 +208,7 @@ jobs:
           # openjdk-8：老安卓编译用的 Java 8
           # gcc-aarch64-linux-gnu：系统自带的新版 64 位 ARM 编译器，下面当备用
           sudo apt-get install -y --no-install-recommends \
-            git-lfs python2 python2-dev openjdk-8-jdk ccache \
+            git-lfs python2 python2-dev openjdk-8-jdk \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
             gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
@@ -241,21 +267,7 @@ jobs:
           # 拉源码时 git 会要个身份，随便填一个不影响
           git config --global user.email "builder@local"
           git config --global user.name "builder"
-          # ---- 第 25 版：让 ccache 的哈希跨轮稳定 ----
-          # 配置写在 $CCACHE_DIR 之外，每轮重写且内容一致，不会被恢复的缓存覆盖。
-          # compiler_check=content 是关键：编译器按内容算哈希，不再看每轮都变的 mtime。
-          mkdir -p /mnt/work/.ccache-conf "$CCACHE_DIR"
-          printf '%s\n' \
-            'compiler_check = content' \
-            'base_dir = /mnt/work' \
-            'hash_dir = false' \
-            'max_size = 8G' > "$CCACHE_CONFIGPATH"
-          cat "$CCACHE_CONFIGPATH"
-          # 打开编译缓存，上限设小一点，别把缓存格子撑爆
-          ccache -M 8G
-          echo "===== 第 25 版 ccache 生效配置 ====="
-          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
-          ccache -s
+          # 第 26 版：ccache 相关配置全部删除（跨轮命中实测为 0，留着只是净开销）
           # 第 15 版：32 位 ARM 编译器单独再装一次并当场验，
           # 它是第四套写死位置的最后一层兜底，不能只靠主名单
           if ! ls /usr/bin/arm-linux-gnueabihf-gcc* >/dev/null 2>&1; then
@@ -484,38 +496,8 @@ jobs:
           fi
           rm -f /tmp/tc.pkg
 
-      # ---- 第 4 步：恢复上次的编译缓存 ----
-      # actions/cache = 网站给的缓存格子，每仓库 10G，跟成品存储不共用
-      - name: 恢复编译缓存
-        uses: actions/cache@v4
-        with:
-          path: /mnt/work/.ccache
-          # 第 25 版：key 按轮次换，每轮 post 都能存一份新的；
-          # restore-keys 前缀由 GitHub 恢复到最近创建的那份，成果逐轮累积。
-          # 末行 v1 兜底：第 24 版固定 key 存下的 0.94G 不浪费。
-          key: m16s-ccache-v2-${{ github.run_number }}
-          restore-keys: |
-            m16s-ccache-v2-
-            m16s-ccache-v1
-
-      # ---- 第 4.5 步（第 25 版新增）：恢复缓存之后再落一次 ccache 配置 ----
-      # actions/cache 恢复的是 /mnt/work/.ccache 整个目录，若它有 ccache.conf 会覆盖之前写的。
-      # 这里在恢复完成后重写一份，保证无论 ccache 读 CCACHE_CONFIGPATH 还是默认
-      # $CCACHE_DIR/ccache.conf，拿到的都是同一套跨轮稳定配置。
-      - name: 应用 ccache 跨轮命中配置
-        run: |
-          mkdir -p /mnt/work/.ccache-conf "$CCACHE_DIR"
-          printf '%s\n' \
-            'compiler_check = content' \
-            'base_dir = /mnt/work' \
-            'hash_dir = false' \
-            'max_size = 8G' > "$CCACHE_CONFIGPATH"
-          cp "$CCACHE_CONFIGPATH" "$CCACHE_DIR/ccache.conf"
-          echo "===== 恢复后实际生效的 ccache 配置 ====="
-          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
-          echo "===== 恢复到的缓存 ====="
-          du -sh "$CCACHE_DIR" 2>/dev/null || echo "（本轮没有可恢复的缓存）"
-          ccache -s | head -6
+      # 第 26 版：原第 4 步「恢复编译缓存」(actions/cache) 与第 4.5 步
+      # 「应用 ccache 跨轮命中配置」整段删除。不再下载 0.9G 缓存、不再有 post 上传。
 
       # ---- 第 5 步：按清单拉源码 ----
       # 关键：清单里写的下载地址是各上游原地址，
@@ -688,7 +670,7 @@ jobs:
           echo "===== 引导文件（上一页刚生成）====="
           need bootloader/uboot/build/u-boot.bin
           echo "===== 基础命令（含第 16 版补的 mkimage）====="
-          for x in python java ccache git repo dtc flex bison gperf xmllint \
+          for x in python java git repo dtc flex bison gperf xmllint \
                    mkimage zip unzip make gawk curl tar xz openssl perl; do
             if command -v "$x" >/dev/null 2>&1; then echo "OK   $x"; else echo "缺失命令 $x"; fail=1; fi
           done
@@ -763,7 +745,6 @@ jobs:
         run: |
           cd "$WORK"
           export PATH="$HOME/bin:$PATH"
-          export USE_CCACHE=1
           # 第 8 版补 1：关掉语言环境，老分词工具在新系统上会因此崩溃
           export LC_ALL=C
           # 第 10 版：分词工具（flex）= 把描述文件转成代码的小工具
@@ -799,49 +780,9 @@ jobs:
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
           # 直接调 soong_ui.bash，-j2 由 config.go 的 parseArgs 解析，ninja 与 kati 一起降到 2。
-          echo "===== 第 25 版编译前短反馈（不对就在几分钟内停）====="
+          echo "===== 第 26 版编译前短反馈 ====="
           echo "调用：build/soong/soong_ui.bash --make-mode -j2 otapackage"
-          echo "----- ccache 生效配置（关键项）-----"
-          ccache -p | grep -E 'compiler_check|base_dir|hash_dir|cache_dir|max_size' || true
-          echo "恢复到的编译缓存："
-          du -sh "$CCACHE_DIR" 2>/dev/null || echo "（本轮没有可恢复的缓存）"
-          ccache -s | head -6
-          echo "----- 编译器 mtime（每轮都会变，content 检查正是为此）-----"
-          for f in \
-            /opt/toolchains/gcc-linaro-aarch64-none-elf-4.8-2013.11_linux/bin/aarch64-none-elf-gcc \
-            /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc \
-            /opt/toolchains/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc \
-            /opt/toolchains/gcc-linaro-6.3.1-2017.02-x86_64_arm-linux-gnueabihf/bin/arm-linux-gnueabihf-gcc; do
-            stat -c '%y  %n' "$(readlink -f "$f")" 2>/dev/null || true
-          done
-
-          # 硬验配置：没生效就立刻停，不再花三小时赌
-          bad=0
-          for kv in 'compiler_check = content' 'base_dir = /mnt/work' 'hash_dir = false'; do
-            if grep -qF "$kv" "$CCACHE_CONFIGPATH"; then echo "OK   $kv"
-            else echo "错误：ccache 配置没落地 → $kv"; bad=1; fi
-          done
-          if [ "$bad" != 0 ]; then
-            echo "ccache 跨轮命中配置没落地，停在编译之前"
-            exit 1
-          fi
-
-          # 命中自测：同一条命令跑两遍，第二遍必须命中
-          # 验证的是「哈希在本轮配置下稳定可复用」，不是模拟 soong 的 clang
-          echo "----- ccache 命中自测（编译前几秒）-----"
-          printf 'int main(void){return 0;}\n' > /tmp/m16s_ccache_probe.c
-          rm -f /tmp/m16s_ccache_probe.o
-          ccache -z >/dev/null 2>&1 || true
-          ccache gcc -c /tmp/m16s_ccache_probe.c -o /tmp/m16s_ccache_probe.o
-          rm -f /tmp/m16s_ccache_probe.o
-          ccache gcc -c /tmp/m16s_ccache_probe.c -o /tmp/m16s_ccache_probe.o
-          hits=$(ccache -s | awk '/Hits:/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
-          echo "自测命中数：$hits（应为 1）"
-          if [ "$hits" != "1" ]; then
-            echo "ccache 自测没命中，说明哈希不稳定，停在编译之前"
-            exit 1
-          fi
-          echo "OK   ccache 配置生效且可命中"
+          echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
           free -h
           df -h "$WORK"
@@ -849,10 +790,10 @@ jobs:
 
           # ---- 第 25 版：预算 3h30 = 12600s ----
           # 已知被掐点：3h / 3h47 / 4h26；3h47 = 13620s，12600s 比它早约 17 分钟，
-          # 留出的余量给优雅停、ccache 统计、post 存缓存与收尾。远小于 360 分钟硬上限。
+          # 留出的余量给优雅停与收尾。远小于 360 分钟硬上限。
           # 不取 5h：那已越过所有已知死点，等于把预算放进「必被回收」的区间。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 25 版编译预算：12600 秒（3 小时 30 分）====="
+          echo "===== 第 26 版编译预算：12600 秒（3 小时 30 分）====="
           date -u '+预算开始(UTC) %F %T'
           timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j2 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
@@ -866,16 +807,13 @@ jobs:
             echo "IMG=$IMG" >> "$GITHUB_ENV"
           else
             echo "===== 本轮结论：预热轮（未出包）====="
-            echo "预算内没走到 otapackage；本轮编过的结果会在任务收尾时存进缓存。"
-            echo "下一轮恢复最近一份缓存从 0% 重跑；命中的 C/C++ 节点 clang 不启动，"
-            echo "同样预算内推进更远、内存峰值更低。注意：out/ 与 ninja 状态不跨轮。"
+            echo "预算内没走到 otapackage。本版不使用缓存，out/ 与 ninja 状态不跨轮；"
+            echo "下一轮仍是同一按钮、从 0% 全新重跑。"
           fi
-          echo "===== ccache 收尾统计 ====="
-          ccache -s
           echo "===== 资源收尾 ====="
           free -h
           df -h "$WORK"
-          echo "===== 任务正常收工，post 将保存编译缓存 ====="
+          echo "===== 任务正常收工，日志与归档完整 ====="
 
       # ---- 第 9 步：成品放进草稿发行版 ----
       # 只创建草稿 / 上传附件，绝不 publish（发布），也不进普通附件通道
@@ -908,12 +846,10 @@ jobs:
           fi
           echo "完成。草稿位置：仓库 → Releases → 带 Draft 标记的那一条"
 
-      # ---- 收尾：只留编译缓存，不留源码 ----
-      # 临时盘在任务结束时由网站销毁，这里只清掉占地方的东西
+      # ---- 收尾：临时盘在任务结束时由网站销毁 ----
       - name: 收尾
         if: always()
         run: |
-          ccache -s || true
           free -h || true
           df -h || true
           date -u '+收尾(UTC) %F %T' || true
