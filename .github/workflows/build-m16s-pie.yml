@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 29 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 28 版）
+# M16S 安卓 9 云编译流程 · 第 30 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 29 版）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -219,6 +219,36 @@
 #     手动按钮、runs-on: ubuntu-22.04、无缓存、13 个步骤名。
 #   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
 # ============================================================
+#
+# 第 30 版（只修草稿上传一个 bug，编译逻辑一个字不动）：
+#   第 29 版 #30 实测（-j4、14400s、扩清理清单）：
+#     总时长 2h38m55s，编译步骤 2h25m43s 绿勾，
+#     「成品放入草稿发行版」被触发（if: env.IMG != '' 成立）
+#       = out/target/product/hertz/update.img 真的生成了，
+#       20 多轮来第一次出包；SIZE 检查也通过（小于 2GiB）。
+#     但该步骤红叉：
+#       创建草稿（不会生成版本标记、不会对外可见）
+#       failed to run git: fatal: not a git repository (or any of the parent directories): .git
+#       Error: Process completed with exit code 1.
+#     原因确定：步骤开头 cd "$WORK"（=/mnt/work）后，那只是 repo sync 拉下来的
+#       源码树，本身不是 git 仓库（各子库的 .git 在 .repo 下）。gh 默认靠本地
+#       git remote 推断要操作哪个仓库，于是报 not a git repository，
+#       release view / create 都没发出去。包随 runner 销毁，所以必须补这一处再跑一轮。
+#
+#   本版改动（唯一功能改动，全在「成品放入草稿发行版」一步）：
+#     1. env 增加 GH_REPO: ${{ github.repository }}，gh 官方支持用它显式指定
+#        owner/name，不再需要本地 git 仓库推断。
+#     2. 三个 gh 命令（view / upload / create）各显式带 -R "$GH_REPO"，
+#        与环境变量双保险，日志里也一眼可见目标仓库。
+#     3. 步骤开头打印目标仓库与成品大小，便于几分钟内核对。
+#     不改：cd "$WORK"、相对路径 IMG、2GiB 检查、草稿/不发布语义、GITHUB_TOKEN。
+#
+#   本版保留（一个都不动）：-j4、预算 14400s、timeout -k 30 -s INT 优雅停 + || true、
+#     第 28 版扩好的清理清单与量化打印、编译步骤 /tmp 运行期清理、
+#     update.img 判定、编译前资源基线、资源收尾、6 小时上限、手动按钮、
+#     runs-on: ubuntu-22.04、无缓存、13 个步骤名。
+#   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -258,7 +288,7 @@ jobs:
 
     # steps：一步一步要做的事
     steps:
-      # ---- 第 1 步：腾空间（第 28 版扩好的清单，第 29 版原样保留）----
+      # ---- 第 1 步：腾空间（第 28 版扩好的清单，第 29/30 版原样保留）----
       - name: 清理预装软件、准备临时盘
         run: |
           echo "清理前的空间："
@@ -292,7 +322,7 @@ jobs:
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
           AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
-          echo "===== 第 29 版清理结果（清单同第 28 版）====="
+          echo "===== 第 30 版清理结果（清单同第 28 版）====="
           echo "清理前可用(字节)：$BEFORE"
           echo "清理后可用(字节)：$AFTER"
           echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
@@ -876,17 +906,17 @@ jobs:
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
 
-          # ---- 第 23 版查实的入口；第 29 版把并发从 -j3 提到 -j4 ----
+          # ---- 第 23 版查实的入口；第 29 版把并发从 -j3 提到 -j4，第 30 版保持 -j4 ----
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
           # 直接调 soong_ui.bash，-j4 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 4。
-          echo "===== 第 29 版编译前短反馈 ====="
+          echo "===== 第 30 版编译前短反馈 ====="
           echo "调用：build/soong/soong_ui.bash --make-mode -j4 otapackage"
           echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
           free -h
           df -h "$WORK"
-          # 第 28 版加、第 29 版保留：收掉前面几步留下的 /tmp 大件与 apt 缓存，
+          # 第 28 版加、第 29/30 版保留：收掉前面几步留下的 /tmp 大件与 apt 缓存，
           # 不碰 $WORK、不影响 ninja 状态，给打包阶段多留一点余量
           sudo rm -rf /tmp/tc.pkg /tmp/libtinfo5.deb /tmp/libncurses5.deb \
                       /var/cache/apt/archives/*.deb || true
@@ -895,7 +925,7 @@ jobs:
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
-          # ---- 第 29 版：预算 4h = 14400s ----
+          # ---- 第 29 版定、第 30 版保持：预算 4h = 14400s ----
           # 第 28 版实测慢宿主（SATA）3h30m13s 只到 85%，按 4.49 节点/秒
           # 外推还需约 36 分钟 + 打包，故给到 4h，配合 -j4 的吞吐提升。
           # 旧被掐点 3h / 3h47 / 4h26 来自旧版（并发 6、无优雅停、ccache 开销），
@@ -903,7 +933,7 @@ jobs:
           # 有 -s INT 主动收工兜底，不会再出现 job 被抹掉或 22 字节归档。
           # 总时长约 4h12m，远小于 360 分钟硬上限；不取 5h。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 29 版编译预算：14400 秒（4 小时）====="
+          echo "===== 第 30 版编译预算：14400 秒（4 小时）====="
           date -u '+预算开始(UTC) %F %T'
           timeout -k 30 -s INT 14400 bash build/soong/soong_ui.bash --make-mode -j4 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
@@ -934,22 +964,29 @@ jobs:
         env:
           # GITHUB_TOKEN = 网站自动发的临时通行证，不用自己申请
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 第 30 版：$WORK 是 repo sync 的源码树，不是 git 仓库；
+          # gh 默认靠 git remote 推断仓库会报 not a git repository。
+          # 显式给 owner/name，gh 不再需要本地 git 上下文。
+          GH_REPO: ${{ github.repository }}
         run: |
           cd "$WORK"
           IMG="${{ env.IMG }}"
           SIZE=$(stat -c%s "$IMG")
+          echo "===== 第 30 版草稿上传 ====="
+          echo "目标仓库：$GH_REPO"
+          echo "成品大小（字节）：$SIZE"
           # 单个附件必须小于 2 GiB；超了就停，别硬传
           if [ "$SIZE" -ge 2147483648 ]; then
             echo "成品达到 2GiB 上限，需要拆分后再传"
             exit 1
           fi
           TAG="$DRAFT_TAG"
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             echo "草稿已存在，覆盖同名附件"
-            gh release upload "$TAG" "$IMG" --clobber
+            gh release upload "$TAG" "$IMG" --clobber -R "$GH_REPO"
           else
             echo "创建草稿（不会生成版本标记、不会对外可见）"
-            gh release create "$TAG" "$IMG" \
+            gh release create "$TAG" "$IMG" -R "$GH_REPO" \
               --draft \
               --title "M16S 安卓9 自用草稿" \
               --notes "手动编译产物，仅自用，不发布、不分发"
