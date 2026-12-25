@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 28 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 27 版）
+# M16S 安卓 9 云编译流程 · 第 29 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 28 版）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -187,6 +187,38 @@
 #     手动按钮、runs-on: ubuntu-22.04、无缓存。
 #   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
 # ============================================================
+#
+# 第 29 版（只改两个数字：并发 -j3 → -j4、预算 12600 → 14400）：
+#   第 28 版 #29 实测（-j3、12600s、扩清理清单）：
+#     3h30m13s 预算到点优雅停在 85% (56679/66468)，全绿勾正常收工；
+#     磁盘 113G/146G 剩 34G（78%）、内存 14G 可用、swap 44Mi、无 Killed、
+#     无 No space left。对比 #28 在 99% 时 146G/146G 52M 100%，
+#     扩清理清单确实把磁盘墙拆掉了，本版完整保留。
+#   剩下的瓶颈是「慢宿主 + 时间」：#28 的 /boot/efi 挂 /dev/nvme0n1p15（NVMe），
+#     2h38m39s 干完 66462 节点（≈7.0 节点/秒）；#29 挂 /dev/sda15（SATA），
+#     3h30m13s 只干 56679 节点（≈4.49 节点/秒），慢约 36%，宿主分配我们控制不了。
+#     按 4.49 节点/秒外推，剩 9789 个任务还要约 36 分钟，
+#     加 target_files zip 与约 1.6G 的 OTA 打包，保守需 45~60 分钟。
+#
+#   本版两处改动（同一个瓶颈从两头补，都有实测依据）：
+#     1. -j3 → -j4：诊断实测 nproc=4，还闲着一个核；#29 内存 14G 可用、
+#        swap 44Mi，#28 -j3 峰值也只 1.0G/3.0G，内存不是瓶颈。
+#        慢宿主瓶颈是 I/O 等待，多一路并行把等待重叠掉。
+#     2. 12600 → 14400（3h30 → 4h）：按上面外推慢宿主需约 4h15m 编译，
+#        4h 配合 -j4 的吞吐提升后余量足够；总时长约 4h12m，
+#        远小于 360 分钟硬上限。不取 5h（已越过所有已知死点）。
+#   关于 3h47 旧被掐点：那来自旧版（并发 6、无优雅停、有 ccache 开销、磁盘 132G）；
+#     第 24 版起连续 7 轮正常收工，#29 总时长 3h41m28s 是实测安全值，
+#     且有 timeout -s INT 主动收工兜底，最坏也只是优雅停在更高进度，
+#     不会再出现 job 被抹掉或 22 字节归档。此处越过旧死点约 25 分钟，
+#     属条件已变后的有限外推，不确定性明写在此。
+#
+#   本版保留（一个都不动）：第 28 版扩好的清理清单与量化打印、
+#     编译步骤的 /tmp 运行期垃圾清理、timeout -k 30 -s INT 优雅停 + || true、
+#     update.img 判定、草稿发行版、编译前资源基线、资源收尾、6 小时上限、
+#     手动按钮、runs-on: ubuntu-22.04、无缓存、13 个步骤名。
+#   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -226,7 +258,7 @@ jobs:
 
     # steps：一步一步要做的事
     steps:
-      # ---- 第 1 步：腾空间（第 28 版：预装大目录一次清干净）----
+      # ---- 第 1 步：腾空间（第 28 版扩好的清单，第 29 版原样保留）----
       - name: 清理预装软件、准备临时盘
         run: |
           echo "清理前的空间："
@@ -260,7 +292,7 @@ jobs:
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
           AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
-          echo "===== 第 28 版清理结果 ====="
+          echo "===== 第 29 版清理结果（清单同第 28 版）====="
           echo "清理前可用(字节)：$BEFORE"
           echo "清理后可用(字节)：$AFTER"
           echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
@@ -844,17 +876,17 @@ jobs:
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
 
-          # ---- 第 23 版查实的入口；第 27 版把并发从 -j2 提到 -j3，第 28 版保持 -j3 ----
+          # ---- 第 23 版查实的入口；第 29 版把并发从 -j3 提到 -j4 ----
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
-          # 直接调 soong_ui.bash，-j3 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 3。
-          echo "===== 第 28 版编译前短反馈 ====="
-          echo "调用：build/soong/soong_ui.bash --make-mode -j3 otapackage"
+          # 直接调 soong_ui.bash，-j4 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 4。
+          echo "===== 第 29 版编译前短反馈 ====="
+          echo "调用：build/soong/soong_ui.bash --make-mode -j4 otapackage"
           echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
           free -h
           df -h "$WORK"
-          # 第 28 版：收掉前面几步留下的 /tmp 大件与 apt 缓存，
+          # 第 28 版加、第 29 版保留：收掉前面几步留下的 /tmp 大件与 apt 缓存，
           # 不碰 $WORK、不影响 ninja 状态，给打包阶段多留一点余量
           sudo rm -rf /tmp/tc.pkg /tmp/libtinfo5.deb /tmp/libncurses5.deb \
                       /var/cache/apt/archives/*.deb || true
@@ -863,14 +895,17 @@ jobs:
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
-          # ---- 第 25 版：预算 3h30 = 12600s ----
-          # 已知被掐点：3h / 3h47 / 4h26；3h47 = 13620s，12600s 比它早约 17 分钟，
-          # 留出的余量给优雅停与收尾。远小于 360 分钟硬上限。
-          # 不取 5h：那已越过所有已知死点，等于把预算放进「必被回收」的区间。
+          # ---- 第 29 版：预算 4h = 14400s ----
+          # 第 28 版实测慢宿主（SATA）3h30m13s 只到 85%，按 4.49 节点/秒
+          # 外推还需约 36 分钟 + 打包，故给到 4h，配合 -j4 的吞吐提升。
+          # 旧被掐点 3h / 3h47 / 4h26 来自旧版（并发 6、无优雅停、ccache 开销），
+          # 第 24 版起连续 7 轮正常收工，#29 总时长 3h41m28s 实测安全；
+          # 有 -s INT 主动收工兜底，不会再出现 job 被抹掉或 22 字节归档。
+          # 总时长约 4h12m，远小于 360 分钟硬上限；不取 5h。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 28 版编译预算：12600 秒（3 小时 30 分）====="
+          echo "===== 第 29 版编译预算：14400 秒（4 小时）====="
           date -u '+预算开始(UTC) %F %T'
-          timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j3 otapackage || true
+          timeout -k 30 -s INT 14400 bash build/soong/soong_ui.bash --make-mode -j4 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
           date -u '+命令返回(UTC) %F %T'
 
