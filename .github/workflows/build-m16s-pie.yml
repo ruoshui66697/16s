@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 25 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 24 版）
+# M16S 安卓 9 云编译流程 · 第 27 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 26 版）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -141,6 +141,23 @@
 #     编译前资源基线、资源收尾、6 小时作业上限、手动按钮、草稿发行版。
 #   预热轮文案改成中性：不再说「结果会存进缓存」，因为本版确实不存。
 #   心跳、build.log/res.log、失败摘要仍不复活；不再有任何 post 存缓存动作。
+# ============================================================
+
+# 第 27 版（只改一个数字：编译并发 -j2 → -j3）：
+#   第 26 版实测（3h30 = 12600s、-j2、无缓存）：81% (54216/66468)，
+#   预算到点优雅停、全绿勾正常收工、日志与归档完整；
+#   资源收尾：内存可用 14G、swap 只用了 36Mi、磁盘 119G/146G 剩 28G。
+#   诊断实测 nproc=4，只让 soong 用 2 核，一半算力闲着；
+#   内存与磁盘都没吃紧，加并发不逼近 3h47 被掐点，也不加时间、不加缓存、不加设备。
+#   查实过的空白区：旧版 make -j3 从未生效（config.go:61 默认 NumCPU()+2，
+#   :107 Unset MAKEFLAGS），第 23 版查实后是从 6 直接跳到 2，中间档 3 从没在
+#   「无 ccache 开销 + 无 tee 落盘 + 真 -j 走 parseArgs + 优雅停兜底」这套干净条件下跑过。
+#
+#   本版保留（一个都不动）：预算 12600s、timeout -k 30 -s INT 优雅停 + || true、
+#   update.img 判定、草稿发行版、编译前资源基线、资源收尾、6 小时上限、
+#   手动按钮、无缓存、心跳/失败摘要不复活。
+#   判据：进度是否明显高于 81%，收尾 swap 是否仍几乎没动；
+#   若 swap 被大量吃掉或出现 Killed，即内存峰值到顶，这条线到此为止。
 # ============================================================
 
 # name：这个流程在网页上显示的名字
@@ -776,12 +793,12 @@ jobs:
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
 
-          # ---- 第 23 版：并行度压到真正生效的入口 ----
+          # ---- 第 23 版查实的入口；第 27 版把并发从 -j2 提到 -j3 ----
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
-          # 直接调 soong_ui.bash，-j2 由 config.go 的 parseArgs 解析，ninja 与 kati 一起降到 2。
-          echo "===== 第 26 版编译前短反馈 ====="
-          echo "调用：build/soong/soong_ui.bash --make-mode -j2 otapackage"
+          # 直接调 soong_ui.bash，-j3 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 3。
+          echo "===== 第 27 版编译前短反馈 ====="
+          echo "调用：build/soong/soong_ui.bash --make-mode -j3 otapackage"
           echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
           free -h
@@ -793,9 +810,9 @@ jobs:
           # 留出的余量给优雅停与收尾。远小于 360 分钟硬上限。
           # 不取 5h：那已越过所有已知死点，等于把预算放进「必被回收」的区间。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 26 版编译预算：12600 秒（3 小时 30 分）====="
+          echo "===== 第 27 版编译预算：12600 秒（3 小时 30 分）====="
           date -u '+预算开始(UTC) %F %T'
-          timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j2 otapackage || true
+          timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j3 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
           date -u '+命令返回(UTC) %F %T'
 
