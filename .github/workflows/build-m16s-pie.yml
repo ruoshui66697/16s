@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 27 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 26 版）
+# M16S 安卓 9 云编译流程 · 第 28 版
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 27 版）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -159,6 +159,34 @@
 #   判据：进度是否明显高于 81%，收尾 swap 是否仍几乎没动；
 #   若 swap 被大量吃掉或出现 Killed，即内存峰值到顶，这条线到此为止。
 # ============================================================
+#
+# 第 28 版（根因确诊后只动两处腾空间动作，其余全不动）：
+#   第 27 版 #28 实测（-j3、12600s、无缓存）：2h38m39s 跑到 99% (66462/66468)，
+#   差 6 个任务，在 Package target files 处被打死：
+#     ##[warning]You are running out of disk space. Free space left: 54 MB
+#     FAILED: .../hertz-target_files-eng.runner.zip
+#     ##[error]No space left on device : '/home/runner/actions-runner/extracted/_diag/pages/...log'
+#     收尾 df：/dev/root 146G 146G 52M 100% /
+#   内存 14G available、swap 1.0G/3.0G、无 Killed → 根因确诊：磁盘写满，不是内存。
+#   推翻此前「磁盘不是死因」的判断：前几轮都在预算到点优雅停，停在打包之前，
+#   根本没走到会吃满盘的那一步，所以从来没出现过空间提示。
+#
+#   -j3 判据通过并保留：同样 12600s 预算，-j2 是 3h30 到 81%，
+#   -j3 是 2h38m39s 到 99%，时间不再是瓶颈，预算还剩约 51 分钟。
+#
+#   本版改动一：把第 1 步「清理预装软件、准备临时盘」的删除清单扩全，
+#     一次清干净 runner 预装大目录（hostedtoolcache 整目录、boost、miniconda、
+#     node_modules、rustup/cargo、az、pipx、gcloud sdk、各类语言缓存、apt 缓存）。
+#     不碰：/usr/lib/jvm（后面 apt 装 openjdk-8-jdk 看 dpkg 状态，删了不会重装）、
+#           /home/runner/actions-runner（runner 自身）、/usr/bin/gh（草稿发行版要用）。
+#     同一步打印清理前/后可用字节与本版腾出的 GiB，一眼看出余量够不够。
+#   本版改动二：编译步骤在资源基线之后、编译命令之前，
+#     只删流程自己留下的 /tmp 大件与 apt 缓存，不碰 $WORK，不影响 ninja 状态。
+#   本版保留（一个都不动）：-j3、预算 12600s、timeout -k 30 -s INT 优雅停 + || true、
+#     update.img 判定、草稿发行版、编译前资源基线、资源收尾、6 小时上限、
+#     手动按钮、runs-on: ubuntu-22.04、无缓存。
+#   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -198,21 +226,44 @@ jobs:
 
     # steps：一步一步要做的事
     steps:
-      # ---- 第 1 步：腾空间 ----
+      # ---- 第 1 步：腾空间（第 28 版：预装大目录一次清干净）----
       - name: 清理预装软件、准备临时盘
         run: |
           echo "清理前的空间："
           df -h
-          # 删掉网站预装、我们用不上的大块东西
+          BEFORE=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
+          # 删掉网站预装、这套流程完全用不上的大块东西。
+          # 不碰 /usr/lib/jvm（后面 apt 装 openjdk-8-jdk，删了 dpkg 认为已装不会重装）、
+          # 不碰 /home/runner/actions-runner（runner 自身）、不碰 /usr/bin/gh（草稿要用）。
           sudo rm -rf /usr/share/dotnet \
                       /usr/local/lib/android \
                       /opt/ghc \
                       /usr/local/share/powershell \
                       /usr/share/swift \
                       /usr/local/.ghcup \
-                      /opt/hostedtoolcache/CodeQL || true
+                      /opt/hostedtoolcache \
+                      /usr/local/share/boost \
+                      /usr/local/lib/node_modules \
+                      /usr/share/miniconda \
+                      /usr/share/kotlinc \
+                      /usr/share/gradle \
+                      /opt/az \
+                      /opt/pipx \
+                      /usr/lib/google-cloud-sdk \
+                      /home/runner/.rustup \
+                      /home/runner/.cargo \
+                      /home/runner/.cache/pip \
+                      /home/runner/.npm \
+                      /var/cache/apt/archives/*.deb \
+                      /var/lib/apt/lists/* || true
+          sudo apt-get clean || true
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
+          AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
+          echo "===== 第 28 版清理结果 ====="
+          echo "清理前可用(字节)：$BEFORE"
+          echo "清理后可用(字节)：$AFTER"
+          echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
           echo "清理后的空间："
           df -h
 
@@ -793,15 +844,22 @@ jobs:
           #           这套 P 源码若不吃它，上面已移走该库参考 dump 兜底
           export SKIP_ABI_CHECKS=true
 
-          # ---- 第 23 版查实的入口；第 27 版把并发从 -j2 提到 -j3 ----
+          # ---- 第 23 版查实的入口；第 27 版把并发从 -j2 提到 -j3，第 28 版保持 -j3 ----
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
           # 直接调 soong_ui.bash，-j3 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 3。
-          echo "===== 第 27 版编译前短反馈 ====="
+          echo "===== 第 28 版编译前短反馈 ====="
           echo "调用：build/soong/soong_ui.bash --make-mode -j3 otapackage"
           echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
           free -h
+          df -h "$WORK"
+          # 第 28 版：收掉前面几步留下的 /tmp 大件与 apt 缓存，
+          # 不碰 $WORK、不影响 ninja 状态，给打包阶段多留一点余量
+          sudo rm -rf /tmp/tc.pkg /tmp/libtinfo5.deb /tmp/libncurses5.deb \
+                      /var/cache/apt/archives/*.deb || true
+          sudo apt-get clean || true
+          echo "----- 编译开始前可用空间 -----"
           df -h "$WORK"
           date -u '+编译开始(UTC) %F %T'
 
@@ -810,7 +868,7 @@ jobs:
           # 留出的余量给优雅停与收尾。远小于 360 分钟硬上限。
           # 不取 5h：那已越过所有已知死点，等于把预算放进「必被回收」的区间。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 27 版编译预算：12600 秒（3 小时 30 分）====="
+          echo "===== 第 28 版编译预算：12600 秒（3 小时 30 分）====="
           date -u '+预算开始(UTC) %F %T'
           timeout -k 30 -s INT 12600 bash build/soong/soong_ui.bash --make-mode -j3 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
