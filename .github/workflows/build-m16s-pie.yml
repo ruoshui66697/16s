@@ -1,5 +1,5 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 34 版（修正版）
+# M16S 安卓 9 云编译流程 · 第 35 版（Base64 还原版）
 # 放的位置：仓库 .github/workflows/build-m16s-pie.yml（直接覆盖现有同名文件）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -38,6 +38,14 @@
 # 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 #
+# 第 35 版（只动两小段，编译与出包链路一个字不动）：
+#   1. 两个固件改成纯文本 Base64 存进仓库 firmware/mrvl/ 下
+#      （sd8897_uapsta.bin.b64.txt / sdio8897_sdio_combo.bin.b64.txt）；
+#      「板参适配」第 2 段先还原成 .bin，再按基线校验大小和 sha256，
+#      对不上就停在编译之前；还原目录只在临时盘，不写回仓库。
+#   2. 「按清单拉取源码」的 repo init 带网站临时通行证，
+#      公开仓库照跑，改私有仓库也能拉到清单；token 不打印、不落仓库文件。
+#   3. 其余 14 个步骤名、编译命令、补链重打包、500MiB 下限、草稿三附件逐字未动。
 # 第 34 版（方案 A 定案；编译链路与出包链路一个字不动）：
 #   1. 「板参适配（编译前）」按 A 方案重写：七个内核原生开关、
 #      接口名对齐 wlan0、自备固件放置、蓝牙遥控走标准输入设备路径；
@@ -424,7 +432,7 @@ jobs:
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
           AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
-          echo "===== 第 34 版清理结果（清单同第 28 版）====="
+          echo "===== 第 35 版清理结果（清单同第 28 版）====="
           echo "清理前可用(字节)：$BEFORE"
           echo "清理后可用(字节)：$AFTER"
           echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
@@ -735,11 +743,15 @@ jobs:
       # 关键：清单里写的下载地址是各上游原地址，
       # 源码只落到临时盘，我们自己的仓库里始终只有那份清单文件
       - name: 按清单拉取源码
+        env:
+          MANIFEST_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd "$WORK"
           export PATH="$HOME/bin:$PATH"
           # repo init：指定「清单在哪个仓库、哪个分支、哪个文件」
-          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
+          # 第 35 版：带网站临时通行证，公开/私有仓库都能拉到清单；token 不打印、不落仓库文件
+          REPO_URL="${MANIFEST_URL/https:\/\//https:\/\/x-access-token:${MANIFEST_TOKEN}@}"
+          repo init -u "$REPO_URL" -b "$MANIFEST_BRANCH" -m default.xml --depth=1
           # 第 18 版：把仓库里的附加清单放进 repo 认的位置
           # 清单仓库本身被 repo init 放在 .repo/manifests 下
           mkdir -p .repo/local_manifests
@@ -970,11 +982,38 @@ jobs:
           echo "  $NOTE_RFKILL"
           grep -rl "$SD8X_RFKILL_COMPATIBLE" common/arch/arm/boot/dts/amlogic/ 2>/dev/null | head -5 | sed 's/^/  专有栈节点待核对：/' || true
 
-          echo "===== 2. 自备固件放置（不进公开仓库）====="
+          echo "===== 2. 自备固件放置（Base64 文本还原）====="
           echo "  $NOTE_FW_SAME"
           echo "  $WIFI_FW_1($WIFI_FW_1_SIZE, $WIFI_FW_1_SHA256)"
           echo "  $WIFI_FW_2($WIFI_FW_2_SIZE, $WIFI_FW_2_SHA256)"
-          FW_DIR="${M16S_FW_DIR:-$WORK/.repo/manifests/firmware/mrvl}"
+          MANI_FW_DIR="$WORK/.repo/manifests/firmware/mrvl"
+          FW_RESTORE="$WORK/.m16s_fw_restore"
+          FW_B64_OK=0
+          if [ -f "$MANI_FW_DIR/$WIFI_FW_1.b64.txt" ] && [ -f "$MANI_FW_DIR/$WIFI_FW_2.b64.txt" ]; then
+            mkdir -p "$FW_RESTORE"
+            for n in "$WIFI_FW_1" "$WIFI_FW_2"; do
+              tr -d '\r\n' < "$MANI_FW_DIR/$n.b64.txt" | base64 -d > "$FW_RESTORE/$n" || { echo "还原失败：$n"; exit 1; }
+            done
+            ck() {
+              local n="$1" sz="$2" sum="$3"
+              local got_sz got_sum
+              got_sz=$(wc -c < "$FW_RESTORE/$n")
+              got_sum=$(sha256sum "$FW_RESTORE/$n" | awk '{print $1}')
+              if [ "$got_sz" != "$sz" ] || [ "$got_sum" != "$sum" ]; then
+                echo "还原校验失败：$n 大小 $got_sz(应 $sz) sha256 $got_sum(应 $sum)"
+                exit 1
+              fi
+            }
+            ck "$WIFI_FW_1" "$WIFI_FW_1_SIZE" "$WIFI_FW_1_SHA256"
+            ck "$WIFI_FW_2" "$WIFI_FW_2_SIZE" "$WIFI_FW_2_SHA256"
+            echo "  两个固件已从 Base64 文本还原，大小与 sha256 同基线一致"
+            FW_B64_OK=1
+          fi
+          if [ "$FW_B64_OK" = 1 ]; then
+            FW_DIR="${M16S_FW_DIR:-$FW_RESTORE}"
+          else
+            FW_DIR="${M16S_FW_DIR:-$MANI_FW_DIR}"
+          fi
           FW_OK=0
           if [ -f "$FW_DIR/$WIFI_FW_1" ]; then
             for d in device/khadas/hertz/firmware/mrvl \
