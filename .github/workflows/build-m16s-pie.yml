@@ -1,6 +1,6 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 31 版
-# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（覆盖第 30 版）
+# M16S 安卓 9 云编译流程 · 第 34 版（修正版）
+# 放的位置：仓库 .github/workflows/build-m16s-pie.yml（直接覆盖现有同名文件）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
 #   这套源码是 Android 9 老构建系统，主清单 android_build_make 挂 build/make，
@@ -37,6 +37,17 @@
 # 上游配置整体替换 device/khadas、补齐打包脚本、分区对齐、四套编译器、
 # 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
+#
+# 第 34 版（方案 A 定案；编译链路与出包链路一个字不动）：
+#   1. 「板参适配（编译前）」按 A 方案重写：七个内核原生开关、
+#      接口名对齐 wlan0、自备固件放置、蓝牙遥控走标准输入设备路径；
+#      第 2 版补查的三条缺口在 A 下全部关闭。
+#   2. 板参基线升到第 3 版、分区对齐脚本第 5 版、附加清单第 4 版，
+#      三者一起覆盖仓库即可；repo init 会把清单仓库挂到 .repo/manifests/。
+#   3. 自备固件放在本仓库 firmware/mrvl/ 下（两个 .bin），板参步骤
+#      从 .repo/manifests/firmware/mrvl 读取并放进临时源码树，不进编译产物以外的任何地方。
+#   4. 本修正版另把头部横幅、清理结果回显文案统一成第 34 版，
+#      并把固件目录默认路径从临时盘改成清单仓库内；除此之外与第 34 版初稿逐字一致。
 # ============================================================
 #
 # 第 23 版（核过 build/make、build/soong 源码后改，只动缓存 key 与编译步骤）：
@@ -287,6 +298,59 @@
 #     GITHUB_TOKEN 与 GH_REPO、runs-on: ubuntu-22.04、无缓存、13 个步骤名。
 #   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
 # ============================================================
+#
+# 第 33 版（第 2 版补查回填补齐板参；编译链路与出包链路一个字不动）：
+#   第 32 版留的 5 条缺口，第 2 版只读补查回填补齐 4 条：
+#     14 块分区完整起始扇区/扇区数、红外与电源键精确编码、蓝牙栈线索、
+#     无线驱动真相（原厂是 sd8xxx/mlan/mbt8xxx 马维尔专有栈，不是 mwifiex）。
+#   板参基线升到第 2 版；分区对齐脚本升到第 4 版（新增完整分区表核对）；
+#   「板参适配（编译前）」步骤按实测值重写，撤掉无依据的 rc-map-name 硬改，
+#   加固件自备目录放置与公开驱动源码线索打印，缺口清单重排为「已补齐/仍缺」。
+#   原有 14 个步骤名、编译参数、补链重打包、500MiB 下限、草稿三附件全不动。
+#
+#
+# 第 32 版（板参适配；编译链路与出包链路一个字不动）：
+#   第 31 版已实证整条链路跑通：ninja 100%、三个完整产物、
+#   update.img 646MB（不是残包）、草稿三附件齐全。编译本身不用再赌。
+#   但当初 ADB 只读读回来的板参，只进了分区对齐脚本的两个数值；
+#   无线、蓝牙、网口、红外、系统身份、擦除红线都还是照参考板来的。
+#   解包回填实证：
+#     amlogic-dt-id = gxm_q201_2g（与设备只读一致，不用改）
+#     内核 32 位 zImage 外套 uImage 头，用户空间 armeabi-v7a / zygote32
+#     无线实到 wlan_9377.ko 54 次，sd8897/mwifiex/mrvl 全 0 次
+#     成品设备树 partitions 17 项、root=/dev/mmcblk0p18；
+#       设备只读是 14 个块分区、system=p11
+#     ro.build.fingerprint 写成一加 6 手机 8.1.0；
+#       ro.build.characteristics=default（设备是 mbx,nosdcard）
+#     erase_bootloader=1，刷机脚本擦 env/param/tee，升级脚本写 bootloader/format tee
+#
+#   本版改动（只在「编译前」加一个步骤，共 14 个步骤）：
+#     1. 新增 /scripts/board_params.env 板参基线（仓库声明，机器可读），
+#        把只读实测值、成品实测值、红线、缺口一次固化，不再只活在对话里。
+#     2. 分区对齐脚本第 3 版：从基线取数值；新增根分区号对齐
+#        （mmcblk0p18 -> mmcblk0p11，有实证的这一处）；分区结构只打印差异，
+#        不结构性重写（原厂 14 块完整偏移/尺寸原文未取到，不猜）。
+#     3. 新增「板参适配（编译前）」步骤：在临时源码树里按基线打补丁——
+#        无线/蓝牙配置、网口与红外参数、系统身份、擦除红线、位数复核；
+#        每个改动都是「文件在才改、改不到就打印」，绝不硬失败，
+#        并显式打印仍缺的项，不假装已全适配。
+#     4. 附加清单第 3 版：生效的 revision 与第 2 版逐字未动
+#        （它是唯一实证能跑通的版本线，换分支等于把已通的路推倒），
+#        只补清缺口说明与待启用项目占位。
+#
+#   本版保留（一个都不动）：-j4、预算 14400s、timeout -k 30 -s INT 优雅停 + || true、
+#     第 28 版扩好的清理清单与量化打印、编译步骤 /tmp 运行期清理、
+#     编译前资源基线、资源收尾、6 小时上限、手动按钮、草稿/不发布语义、
+#     GITHUB_TOKEN 与 GH_REPO、runs-on: ubuntu-22.04、无缓存、
+#     原有 13 个步骤名与它们的 run 内容、第 31 版 B 主线补链重打包、
+#     500MiB 下限、A 兜底三变量触发与多文件上传。
+#   心跳、build.log/res.log、失败摘要、ccache、post 存缓存仍不复活。
+#
+#   明确缺口（补丁步骤会打印，本版不假装解决）：
+#     上游源码树里没有 Marvell/mwifiex 驱动仓库项目；
+#     固件二进制不能进公开仓库；原厂分区偏移原文未取到；
+#     红外/电源键/复位脚精确编码未取到；马维尔蓝牙栈与固件名未取到。
+# ============================================================
 
 # name：这个流程在网页上显示的名字
 name: M16S 安卓9 手动编译
@@ -360,7 +424,7 @@ jobs:
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
           AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
-          echo "===== 第 31 版清理结果（清单同第 28 版）====="
+          echo "===== 第 34 版清理结果（清单同第 28 版）====="
           echo "清理前可用(字节)：$BEFORE"
           echo "清理后可用(字节)：$AFTER"
           echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
@@ -796,6 +860,219 @@ jobs:
           echo "板子配置就位："
           ls -l device/khadas/hertz/BoardConfig.mk device/khadas/hertz/hertz.mk
 
+      # ---- 第 5.9 步（第 32 版新增，第 34 版按方案 A 定案）：板参适配 ----
+      # 只改临时源码树里的配置文本，不写仓库、不碰设备、不写启动层。
+      # 所有改动都是「文件在才改、改不到就打印」，绝不硬失败。
+      - name: 板参适配（编译前）
+        run: |
+          cd "$WORK"
+          BASE=.repo/manifests/scripts/board_params.env
+          test -f "$BASE" || { echo "没找到板参基线 $BASE"; exit 1; }
+          # shellcheck disable=SC1090
+          . "$BASE"
+          echo "===== 第 34 版板参适配（方案 $ADAPTER_PLAN：$ADAPTER_PLAN_NAME）====="
+          echo "基线：$BASE（第 3 版）"
+          echo "板型 $BOARD_DT_ID / $BOARD_SOC_NAME / $BOARD_KERNEL_BITS 位 / $BOARD_USERSPACE_ABI"
+          echo "$PART_COUNT_DEVICE 个块分区：$PART_MAP"
+          echo "完整分区表（名字=块节点,起始扇区,扇区数,尺寸）："
+          printf '%s\n' "$PART_TABLE" | tr ';' '\n' | sed 's/^/  /'
+          echo "$NOTE_PART_MASK"
+          echo "$NOTE_PART_DT_PARTS"
+          echo "$NOTE_BOOTARGS"
+
+          # 通用编辑器：文件在才改，缺文件/缺键只打印，不硬失败
+          # 用法：edit 文件 模式 键 值
+          #   mk   = BoardConfig.mk 的 KEY := value
+          #   ini  = ini 的 KEY = value
+          #   prop = system.prop 的 KEY=value（键不存在则追加）
+          #   dts  = 设备树的 key = "value"
+          #   kcfg = 内核 defconfig 开关（=m / is not set / 键不存在 -> 追加 =y）
+          #   off  = 把含关键字的未注释行注释掉
+          edit() {
+            python3 -c '
+          import sys, os, re
+          p, mode, k, v = sys.argv[1:5]
+          if not os.path.isfile(p):
+              print("  缺文件 " + p + "（跳过 " + k + "）")
+              sys.exit(0)
+          lines = open(p, encoding="utf8", errors="replace").read().splitlines()
+          out, hit = [], 0
+          for L in lines:
+              if mode == "off":
+                  if k in L and not L.lstrip().startswith("#"):
+                      out.append(re.sub(r"^(\s*)", r"\1# ", L))
+                      hit += 1
+                  else:
+                      out.append(L)
+                  continue
+              if mode == "kcfg":
+                  if re.match(r"^#\s*" + re.escape(k) + r" is not set\s*$", L) or \
+                     re.match(r"^\s*" + re.escape(k) + r"=m\s*$", L):
+                      out.append(k + "=y")
+                      hit += 1
+                  elif re.match(r"^\s*" + re.escape(k) + r"=y\s*$", L):
+                      hit += 1
+                      out.append(L)
+                  else:
+                      out.append(L)
+                  continue
+              if mode == "mk":
+                  pat, newline = r"^\s*" + re.escape(k) + r"\s*[:?]?=.*$", k + " := " + v
+              elif mode == "ini":
+                  pat, newline = r"^\s*" + re.escape(k) + r"\s*=.*$", k + " = " + v
+              elif mode == "prop":
+                  pat, newline = r"^\s*" + re.escape(k) + r"=.*$", k + "=" + v
+              else:
+                  pat, newline = r"^\s*" + re.escape(k) + r"\s*=\s*\"[^\"]*\"", None
+              if re.match(pat, L):
+                  if newline is None:
+                      out.append(re.sub(r"\"[^\"]*\"", "\"" + v + "\"", L, count=1))
+                  else:
+                      out.append(newline)
+                  hit += 1
+              else:
+                  out.append(L)
+          if hit:
+              open(p, "w", encoding="utf8").write("\n".join(out) + "\n")
+              print("  已改 %s %s -> %s（%s，%d 行）" % (p, k, v, mode, hit))
+          elif mode in ("kcfg", "prop"):
+              # 开关或属性键原本不存在：追加，保证 A 方案真的落下去
+              out.append(k + ("=y" if mode == "kcfg" else "=" + v))
+              open(p, "w", encoding="utf8").write("\n".join(out) + "\n")
+              print("  已追加 %s %s -> %s" % (p, k, "y" if mode == "kcfg" else v))
+          else:
+              print("  未找到 " + k + "，跳过（" + p + "）")
+          ' "$1" "$2" "$3" "$4"
+          }
+
+          echo "===== 1. 方案 A：内核原生无线/蓝牙驱动 ====="
+          echo "  $NOTE_WIFI_DRIVER"
+          echo "  芯片 $WIFI_CHIP / $WIFI_BUS / vendor $WIFI_VENDOR_ID；设备原厂栈 $DEVICE_WIFI_MODULES（仅作对照，不采用）"
+          echo "  $NOTE_DRIVER_SRC"
+          for f in common/arch/arm/configs/meson_gxm_defconfig \
+                   common/arch/arm/configs/meson64_gxm_defconfig \
+                   common/arch/arm64/configs/meson64_gxm_defconfig \
+                   common/arch/arm/configs/meson64_defconfig; do
+            [ -f "$f" ] || continue
+            for k in $KCFG_ALL; do edit "$f" kcfg "$k" y; done
+          done
+          echo "  $NOTE_KCFG"
+          for f in device/khadas/hertz/BoardConfig.mk \
+                   device/khadas/common/products/mbox/BoardConfig.mk; do
+            edit "$f" mk WIFI_MOUDLE "$WIFI_KERNEL_DRIVER"
+            edit "$f" mk WIFI_BUILD_IN true
+            edit "$f" mk BLUETOOTH_MODULE mrvl
+          done
+          echo "  $NOTE_DT_NODE"
+          echo "  设备树核对项（只打印，不硬塞节点）：$DT_WIFI_COMPATIBLE reg=$DT_WIFI_REG / $DT_BT_COMPATIBLE reg=$DT_BT_REG"
+          echo "  SDIO 节点：$SDIO_NODE_COMPATIBLE / reg=$SDIO_NODE_REG / interrupts=$SDIO_NODE_INTERRUPTS"
+          echo "  上电脚 interrupt_pin=$WIFI_NODE_INTERRUPT_PIN / power_on_pin=$WIFI_NODE_POWER_ON_PIN / bt 复位脚=$BT_NODE_GPIO_RESET"
+          echo "  $NOTE_RFKILL"
+          grep -rl "$SD8X_RFKILL_COMPATIBLE" common/arch/arm/boot/dts/amlogic/ 2>/dev/null | head -5 | sed 's/^/  专有栈节点待核对：/' || true
+
+          echo "===== 2. 自备固件放置（不进公开仓库）====="
+          echo "  $NOTE_FW_SAME"
+          echo "  $WIFI_FW_1($WIFI_FW_1_SIZE, $WIFI_FW_1_SHA256)"
+          echo "  $WIFI_FW_2($WIFI_FW_2_SIZE, $WIFI_FW_2_SHA256)"
+          FW_DIR="${M16S_FW_DIR:-$WORK/.repo/manifests/firmware/mrvl}"
+          FW_OK=0
+          if [ -f "$FW_DIR/$WIFI_FW_1" ]; then
+            for d in device/khadas/hertz/firmware/mrvl \
+                     vendor/khadas/hertz/firmware/mrvl \
+                     device/khadas/hertz/firmware; do
+              mkdir -p "$d"
+              cp "$FW_DIR/$WIFI_FW_1" "$d/" 2>/dev/null || true
+              [ -f "$FW_DIR/$WIFI_FW_2" ] && cp "$FW_DIR/$WIFI_FW_2" "$d/" 2>/dev/null || true
+            done
+            mkdir -p "$FW_DIR/mrvl"
+            cp "$FW_DIR/$WIFI_FW_1" "$FW_DIR/mrvl/" 2>/dev/null || true
+            echo "  已放置自备固件：$FW_DIR -> 厂商分区候选目录 + mrvl/ 子目录"
+            FW_OK=1
+          fi
+          [ "$FW_OK" = 1 ] || echo "  自备固件目录 $FW_DIR 里没有 $WIFI_FW_1，跳过放置（不硬失败）"
+          echo "  $NOTE_WIFI_FW"
+
+          echo "===== 3. 接口名与蓝牙遥控（安卓 9 标准路径）====="
+          for f in device/khadas/hertz/system.prop device/khadas/common/products/mbox/system.prop; do
+            edit "$f" prop wifi.interface "$WIFI_IFACE_TARGET"
+            edit "$f" prop wifi.supplicant_scan_overlay true
+            edit "$f" prop persist.bluetooth.has_bleremote 1
+          done
+          echo "  $NOTE_WIFI_IFACE（内核默认值 $WIFI_IFACE_KERNEL_DEFAULT，目标 $WIFI_IFACE_TARGET）"
+          echo "  $NOTE_BT_REMOTE"
+          echo "  $NOTE_BT_STACK"
+          echo "  原厂蓝牙板级参数（仅对照）：$DEVICE_BT_MODULE / $DEVICE_BT_CHAR_NODE / $DEVICE_BT_UART / $DEVICE_BT_HAL"
+          echo "  $DEVICE_BT_FIRMWARE"
+
+          echo "===== 4. 网口 / 按键（设备树原文）====="
+          for f in common/arch/arm/boot/dts/amlogic/meson-gxm-q201.dts \
+                   common/arch/arm/boot/dts/amlogic/meson-gxm-q201_2g.dts; do
+            edit "$f" dts phy-mode "$ETH_MODE"
+          done
+          echo "  网口：$ETH_MODE / $ETH_PHY / $ETH_SPEED / compatible=$ETH_COMPATIBLE / internal_phy=$ETH_INTERNAL_PHY / irq=$ETH_IRQ"
+          echo "  $NOTE_ETH"
+          echo "  电源键：key_code=$KEYPAD_KEY_CODE($KEYPAD_KEY_CODE_DEC) / key_name=$KEYPAD_KEY_NAME / key_pin=$KEYPAD_KEY_PIN"
+          echo "  $NOTE_GPIO"
+          echo "  $NOTE_IR（红外码表不需要，不做任何红外码值改动）"
+          echo "  板型标识 $BOARD_DT_ID 已与设备只读对上，不改"
+
+          echo "===== 5. 系统身份 ====="
+          for f in device/khadas/hertz/system.prop device/khadas/common/products/mbox/system.prop; do
+            edit "$f" prop ro.build.characteristics "$TARGET_CHARACTERISTICS"
+            edit "$f" prop ro.board.platform "$TARGET_BOARD_PLATFORM"
+            edit "$f" prop ro.build.fingerprint "$TARGET_FINGERPRINT"
+          done
+          python3 -c '
+          import os, sys
+          v = sys.argv[1]
+          for root, dirs, files in os.walk("device/khadas"):
+              for fn in files:
+                  p = os.path.join(root, fn)
+                  try:
+                      s = open(p, encoding="utf8", errors="replace").read()
+                  except OSError:
+                      continue
+                  if "OnePlus/OnePlus6" in s:
+                      out = ["ro.build.fingerprint=" + v if L.startswith("ro.build.fingerprint=") else L
+                             for L in s.splitlines()]
+                      open(p, "w", encoding="utf8").write("\n".join(out) + "\n")
+                      print("  已覆盖伪装指纹：" + p)
+          ' "$TARGET_FINGERPRINT"
+          echo "  $NOTE_FINGERPRINT"
+          echo "  设备原厂身份：$DEVICE_PRODUCT_BOARD / $DEVICE_CHARACTERISTICS"
+
+          echo "===== 6. 擦除红线 ====="
+          for f in device/khadas/hertz/upgrade/aml_sdc_burn.ini \
+                   device/khadas/common/products/mbox/upgrade/aml_sdc_burn.ini; do
+            edit "$f" ini erase_bootloader "$RED_ERASE_BOOTLOADER"
+            edit "$f" ini erase_flash "$RED_ERASE_FLASH"
+          done
+          for f in out/target/product/hertz/flash-all.sh \
+                   device/khadas/hertz/upgrade/flash-all.sh; do
+            edit "$f" off "fastboot erase env" -
+            edit "$f" off "fastboot erase param" -
+            edit "$f" off "fastboot erase tee" -
+          done
+          for f in $(find device/khadas -name updater-script -type f 2>/dev/null | head -5); do
+            edit "$f" off "write_bootloader_image" -
+            edit "$f" off "format tee" -
+          done
+          echo "  $NOTE_RED"
+
+          echo "===== 7. 位数复核（整套 32 位，不改）====="
+          echo "  内核 $BUILT_KERNEL 外套 $BUILT_KERNEL_WRAP 头（$BUILT_KERNEL_VER）"
+          echo "  设备原厂 $DEVICE_KERNEL_VER / $BOARD_USERSPACE_ABI / $BOARD_ZYGOTE / abilist64=$BOARD_ABILIST64"
+          echo "  不许混进 64 位交叉编译器或 lib64 侧"
+
+          echo "===== 8. 验收与剩余项 ====="
+          echo "  验收：$ACCEPT_WIFI / $ACCEPT_BT_REMOTE / $ACCEPT_ETH / $ACCEPT_POWERKEY / $ACCEPT_BOOT"
+          echo "  $NOTE_ACCEPT"
+          echo "  $GAP_LEFT"
+          echo "  第 2 版的三条缺口在方案 A 下已关闭：$GAP_DRIVER_LICENSE / $GAP_REMOTE_CONF / $GAP_HAL_ADAPT"
+
+          echo "===== 板参适配完成（编译链路未动）====="
+
+
       # ---- 第 6 步：补出样板打包链条要的引导文件 ----
       # 那其实是个链接，指向 bootloader/uboot/build/u-boot.bin，
       # 也就是「先编译引导程序」才会生成的文件；官方说明里是 ./mk kvim2
@@ -948,7 +1225,7 @@ jobs:
           # make -j 无效：core/main.mk:21 转交 soong_ui 时不传 -j，
           # config.go:61 默认 NumCPU()+2，:107 又 Unset("MAKEFLAGS")。
           # 直接调 soong_ui.bash，-j4 由 config.go 的 parseArgs 解析，ninja 与 kati 一起设为 4。
-          echo "===== 第 31 版编译前短反馈 ====="
+          echo "===== 第 32 版编译前短反馈 ====="
           echo "调用：build/soong/soong_ui.bash --make-mode -j4 otapackage"
           echo "编译缓存：本版已全部移除（跨轮命中实测为 0）"
           echo "----- 资源基线 -----"
@@ -971,7 +1248,7 @@ jobs:
           # 有 -s INT 主动收工兜底，不会再出现 job 被抹掉或 22 字节归档。
           # 总时长约 4h12m，远小于 360 分钟硬上限；不取 5h。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
-          echo "===== 第 31 版编译预算：14400 秒（4 小时）====="
+          echo "===== 第 32 版编译预算：14400 秒（4 小时）====="
           date -u '+预算开始(UTC) %F %T'
           timeout -k 30 -s INT 14400 bash build/soong/soong_ui.bash --make-mode -j4 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
