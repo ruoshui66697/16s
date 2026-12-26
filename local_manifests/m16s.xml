@@ -1,21 +1,43 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  M16S 附加清单 · 第 2 版
-  放到仓库 /local_manifests/m16s.xml（覆盖第 1 版那个文件）
+  M16S 附加清单 · 第 4 版
+  放的位置：仓库 /local_manifests/m16s.xml（覆盖第 3 版那个文件）
   流程文件会在 repo init 之后把它复制进 .repo/local_manifests/，repo 才会读。
 
   第 1 版把配置挂在 device/hertz，结果 lunch 找不到目标：
   上游那份配置里所有路径都写死成 device/khadas/...，换名字全对不上。
-  本版改成「替换」：先移除主清单里同名的项目，再以同一个 path 重新
+  第 2 版改成「替换」：先移除主清单里同名的项目，再以同一个 path 重新
   声明，revision 指向 hertz 分支。这样 device/khadas/... 全部对上，
-  hertz-userdebug 才注册得进编译系统。
+  hertz-userdebug 才注册得进编译系统。第 2 版已实测跑到 100% 出包，
+  第 31 版三个完整产物就是在这份清单上编出来的。
 
-  已核实上游那个分支自带 hertz/upgrade 五个打包文件、
+  第 3 版（板参适配）：生效的 remove-project / project 两条，
+  与第 2 版逐字未动。理由：这条 revision 是唯一实证能把整条编译链
+  跑通的版本线，换分支等于把已通的路重新推倒；
+  无线/蓝牙不对的根源是它名字里的 9377（高通无线芯片），
+  但「改分支」解决不了——上游 khadas 清单里根本没有
+  Marvell/mwifiex 的驱动仓库项目（见 default.xml 的无线项目清单）。
+
+  所以本版把板参适配放到另一条路上：
+    /scripts/board_params.env          板参基线（只读实测值，本仓库自带）
+    /scripts/align_partitions.sh       分区对齐脚本（从基线取值）
+    .github/workflows/build-m16s-pie.yml 的「板参适配（编译前）」步骤
+      在临时源码树里按基线打补丁，并打印仍缺的项，不假装已适配。
+  repo 会把本仓库挂到 .repo/manifests/，上面两个脚本运行时就在
+  .repo/manifests/scripts/ 下，不需要额外下载。
+
+  第 2 版注释里已核实的结论继续有效：
+  上游那个分支自带 hertz/upgrade 五个打包文件、
   hertz/bootloader.img 软链、common/factory.mk 打包规则，
   唯独缺 common/common_partition.xml 和 common/dtsi2xml.sh —— 这两个
   由流程文件在编译时从原分支按上游地址补到临时盘，不进我们仓库。
 
-  许可界限不变：仓库里只有清单与声明，上游配置由 repo 拉到临时盘。
+  仍缺、等确认后再启用（不写死、不猜地址，避免拉源码失败）：
+    Marvell SD8897 的驱动仓库项目与固件仓库项目。
+    确认了真实仓库名/分支后，在下面加一条 project 并去掉注释即可。
+
+  许可界限不变：仓库里只有清单与声明，上游配置由 repo 拉到临时盘；
+  不复制任何原厂受限文件、固件、驱动二进制进公开仓库。
 -->
 <manifest>
   <remove-project name="android_device_khadas" />
@@ -25,4 +47,5 @@
            path="device/khadas"
            remote="lineage-khadas"
            revision="khadas-hertz-pie-tappro9377" />
+
 </manifest>
