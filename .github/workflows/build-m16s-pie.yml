@@ -1,5 +1,5 @@
 # ============================================================
-# M16S 安卓 9 云编译流程 · 第 35 版（Base64 还原版）
+# M16S 安卓 9 云编译流程 · 第 36 版（固件真正进镜像版）
 # 放的位置：仓库 .github/workflows/build-m16s-pie.yml（直接覆盖现有同名文件）
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -38,6 +38,25 @@
 # 编译前总预检、手动按钮、草稿发行版。
 # 死规矩不变：不写自动触发、不点发布、不动启动层、仓库里只有清单与声明
 #
+# 第 36 版（修的是「补丁扑空 / 固件没进镜像」，编译命令与出包链路一字不动）：
+#   第 35 版跑出来的包，第 2 版只读检查按文件名和校验码都没找到两个固件；
+#   流程日志却明写「两个固件已从 Base64 文本还原、大小与 sha256 同基线一致、
+#   已放置自备固件」。根子：只把 .bin 拷进源码树目录，没有登记到编译系统的
+#   拷贝清单（PRODUCT_COPY_FILES），做镜像时不会带上它 → 静默跳过。
+#   同一病还有一串「缺文件，跳过」：补丁按猜的路径找文件，这棵树里大半没有。
+#   本版改动：
+#   1. 板参步骤新增 2.5 段：把两个固件同时登记到 system/etc/firmware/mrvl 与
+#      vendor/firmware/mrvl 两个目标位置；wifi.interface / 蓝牙遥控 / 系统身份
+#      改用 PRODUCT_PROPERTY_OVERRIDES 追加到真实产品配置里（原来找 system.prop 全扑空）；
+#      固件源缺失、产品配置找不到、还原失败一律停在编译之前，不再「不硬失败」。
+#   2. 内核开关改成动态扫描 common 下所有 meson/defconfig 文件，并打印命中数核对；
+#      网口 phy-mode 改成动态扫描所有含 phy-mode 的 dts 再改值，不再猜 q201 文件名。
+#   3. 编译前总预检加硬验：拷贝清单条目数、固件源、三条属性，缺一停在编译前。
+#   4. 编译命令返回后新增「编译后修正」：编译期才生成的 flash-all.sh / .bat /
+#      updater-script，以及已打进 fastboot zip / OTA zip 的同名条目，统一把擦除参数区、
+#      写引导程序镜像那些行注释掉（这两个包无整体签名块，替换条目不破签名）。
+#   5. 重打包后打印固件是否真的出现在 system.img / vendor.img 里，给一眼可判的回显。
+#   6. 编译预算 14400s、-j4、优雅停、补链重打包、500MiB 下限、草稿三附件、14 个步骤名逐字未动。
 # 第 35 版（只动两小段，编译与出包链路一个字不动）：
 #   1. 两个固件改成纯文本 Base64 存进仓库 firmware/mrvl/ 下
 #      （sd8897_uapsta.bin.b64.txt / sdio8897_sdio_combo.bin.b64.txt）；
@@ -432,7 +451,7 @@ jobs:
           sudo mkdir -p /mnt/work
           sudo chown -R runner:runner /mnt/work
           AFTER=$(df --output=avail -B1 / | tail -1 | tr -d ' ')
-          echo "===== 第 35 版清理结果（清单同第 28 版）====="
+          echo "===== 第 36 版清理结果（清单同第 28 版）====="
           echo "清理前可用(字节)：$BEFORE"
           echo "清理后可用(字节)：$AFTER"
           echo "本版腾出(GiB)：$(awk -v a="$AFTER" -v b="$BEFORE" 'BEGIN{printf "%.2f", (a-b)/1073741824}' 2>/dev/null || echo 未知)"
@@ -874,7 +893,8 @@ jobs:
 
       # ---- 第 5.9 步（第 32 版新增，第 34 版按方案 A 定案）：板参适配 ----
       # 只改临时源码树里的配置文本，不写仓库、不碰设备、不写启动层。
-      # 所有改动都是「文件在才改、改不到就打印」，绝不硬失败。
+      # 第 36 版：无关项仍是「文件在才改、改不到就打印」；但固件还原、产品配置、
+      # 拷贝清单登记这些决定功能成败的关键项一律硬失败，杜绝静默跳过。
       - name: 板参适配（编译前）
         run: |
           cd "$WORK"
@@ -882,7 +902,7 @@ jobs:
           test -f "$BASE" || { echo "没找到板参基线 $BASE"; exit 1; }
           # shellcheck disable=SC1090
           . "$BASE"
-          echo "===== 第 34 版板参适配（方案 $ADAPTER_PLAN：$ADAPTER_PLAN_NAME）====="
+          echo "===== 第 36 版板参适配（方案 $ADAPTER_PLAN：$ADAPTER_PLAN_NAME）====="
           echo "基线：$BASE（第 3 版）"
           echo "板型 $BOARD_DT_ID / $BOARD_SOC_NAME / $BOARD_KERNEL_BITS 位 / $BOARD_USERSPACE_ABI"
           echo "$PART_COUNT_DEVICE 个块分区：$PART_MAP"
@@ -961,14 +981,21 @@ jobs:
           echo "  $NOTE_WIFI_DRIVER"
           echo "  芯片 $WIFI_CHIP / $WIFI_BUS / vendor $WIFI_VENDOR_ID；设备原厂栈 $DEVICE_WIFI_MODULES（仅作对照，不采用）"
           echo "  $NOTE_DRIVER_SRC"
-          for f in common/arch/arm/configs/meson_gxm_defconfig \
-                   common/arch/arm/configs/meson64_gxm_defconfig \
-                   common/arch/arm64/configs/meson64_gxm_defconfig \
-                   common/arch/arm/configs/meson64_defconfig; do
-            [ -f "$f" ] || continue
+          KCFG_FILES=$(find common -path '*/configs/*' -type f \
+                        \( -name '*meson*' -o -name '*defconfig*' \) 2>/dev/null | sort)
+          KCFG_N=$(printf '%s\n' "$KCFG_FILES" | grep -c .)
+          echo "  内核配置文件命中数：$KCFG_N"
+          [ "$KCFG_N" -gt 0 ] || { echo "没找到任何内核配置文件，停在编译之前"; exit 1; }
+          for f in $KCFG_FILES; do
+            echo "  内核配置文件：$f"
             for k in $KCFG_ALL; do edit "$f" kcfg "$k" y; done
           done
           echo "  $NOTE_KCFG"
+          echo "  七个开关落地核对（=y 命中文件数）："
+          for k in $KCFG_ALL; do
+            printf '    %s -> ' "$k"
+            grep -l "^$k=y" $KCFG_FILES 2>/dev/null | wc -l
+          done
           for f in device/khadas/hertz/BoardConfig.mk \
                    device/khadas/common/products/mbox/BoardConfig.mk; do
             edit "$f" mk WIFI_MOUDLE "$WIFI_KERNEL_DRIVER"
@@ -1028,10 +1055,60 @@ jobs:
             echo "  已放置自备固件：$FW_DIR -> 厂商分区候选目录 + mrvl/ 子目录"
             FW_OK=1
           fi
-          [ "$FW_OK" = 1 ] || echo "  自备固件目录 $FW_DIR 里没有 $WIFI_FW_1，跳过放置（不硬失败）"
+          if [ "$FW_OK" != 1 ]; then
+            echo "自备固件目录 $FW_DIR 里没有 $WIFI_FW_1；两个 .b64.txt 是否已贴回仓库？停在编译之前"
+            exit 1
+          fi
           echo "  $NOTE_WIFI_FW"
 
+
+          # ---- 第 36 版核心修复：把固件真正接进编译系统 ----
+          # 第 35 版只把 .bin 放进源码树目录，没登记到编译系统的拷贝清单，
+          # 编出来的镜像里就没有固件（第 2 版只读检查按文件名与校验码都没找到）。
+          echo "===== 2.5 固件接入编译系统（拷贝清单 / 产品属性）====="
+          PRODUCT_MK=""
+          for f in device/khadas/hertz/hertz.mk device/khadas/hertz/device.mk \
+                   device/khadas/hertz/full_hertz.mk; do
+            [ -f "$f" ] && { PRODUCT_MK="$f"; break; }
+          done
+          if [ -z "$PRODUCT_MK" ]; then
+            PRODUCT_MK=$(grep -rl "PRODUCT_NAME\|PRODUCT_DEVICE" device/khadas/hertz \
+                         --include='*.mk' 2>/dev/null | head -1)
+          fi
+          [ -n "$PRODUCT_MK" ] || { echo "没找到产品配置文件，停在编译之前"; exit 1; }
+          echo "  产品配置文件：$PRODUCT_MK"
+          FW_SRC_DIR="device/khadas/hertz/firmware/mrvl"
+          mkdir -p "$FW_SRC_DIR"
+          for n in "$WIFI_FW_1" "$WIFI_FW_2"; do
+            if [ ! -s "$FW_SRC_DIR/$n" ]; then
+              cp "$FW_DIR/$n" "$FW_SRC_DIR/$n" || { echo "固件源缺失：$n，停在编译之前"; exit 1; }
+            fi
+            echo "  固件源：$FW_SRC_DIR/$n ($(wc -c < "$FW_SRC_DIR/$n") 字节)"
+          done
+          if ! grep -q "M16S_FW_COPY_BEGIN" "$PRODUCT_MK"; then
+            {
+              echo ""
+              echo "# M16S_FW_COPY_BEGIN（第 36 版：固件 / 接口名 / 身份接入编译系统）"
+              echo "PRODUCT_COPY_FILES += $FW_SRC_DIR/$WIFI_FW_1:system/etc/firmware/mrvl/$WIFI_FW_1"
+              echo "PRODUCT_COPY_FILES += $FW_SRC_DIR/$WIFI_FW_1:vendor/firmware/mrvl/$WIFI_FW_1"
+              echo "PRODUCT_COPY_FILES += $FW_SRC_DIR/$WIFI_FW_2:system/etc/firmware/mrvl/$WIFI_FW_2"
+              echo "PRODUCT_COPY_FILES += $FW_SRC_DIR/$WIFI_FW_2:vendor/firmware/mrvl/$WIFI_FW_2"
+              echo "PRODUCT_PROPERTY_OVERRIDES += wifi.interface=$WIFI_IFACE_TARGET"
+              echo "PRODUCT_PROPERTY_OVERRIDES += wifi.supplicant_scan_overlay=true"
+              echo "PRODUCT_PROPERTY_OVERRIDES += persist.bluetooth.has_bleremote=1"
+              echo "PRODUCT_PROPERTY_OVERRIDES += ro.build.characteristics=$TARGET_CHARACTERISTICS"
+              echo "PRODUCT_PROPERTY_OVERRIDES += ro.board.platform=$TARGET_BOARD_PLATFORM"
+              echo "# M16S_FW_COPY_END"
+            } >> "$PRODUCT_MK"
+            echo "  已追加拷贝清单与产品属性"
+          else
+            echo "  已存在第 36 版追加块，跳过重复追加"
+          fi
+          grep -c 'sd8897_uapsta.bin' "$PRODUCT_MK" | sed 's/^/  拷贝清单里固件行数：/'
+          echo "  固件两个目标位置：system/etc/firmware/mrvl 与 vendor/firmware/mrvl"
+
           echo "===== 3. 接口名与蓝牙遥控（安卓 9 标准路径）====="
+          echo "  第 36 版：这棵树里没有 system.prop，属性已在 2.5 段用 PRODUCT_PROPERTY_OVERRIDES 落到真实产品配置"
           for f in device/khadas/hertz/system.prop device/khadas/common/products/mbox/system.prop; do
             edit "$f" prop wifi.interface "$WIFI_IFACE_TARGET"
             edit "$f" prop wifi.supplicant_scan_overlay true
@@ -1044,10 +1121,15 @@ jobs:
           echo "  $DEVICE_BT_FIRMWARE"
 
           echo "===== 4. 网口 / 按键（设备树原文）====="
-          for f in common/arch/arm/boot/dts/amlogic/meson-gxm-q201.dts \
-                   common/arch/arm/boot/dts/amlogic/meson-gxm-q201_2g.dts; do
+          DTS_HITS=$(grep -rl 'phy-mode' common/arch/*/boot/dts/amlogic/ 2>/dev/null | sort)
+          DTS_N=$(printf '%s\n' "$DTS_HITS" | grep -c .)
+          echo "  含 phy-mode 的设备树文件数：$DTS_N"
+          for f in $DTS_HITS; do
+            echo "  设备树文件：$f"
             edit "$f" dts phy-mode "$ETH_MODE"
+            grep -n 'phy-mode' "$f" | head -3 | sed 's/^/  核对 /'
           done
+          [ "$DTS_N" -gt 0 ] || echo "  !! 没找到 phy-mode，网口百兆可能没改到（请看上面设备树清单）"
           echo "  网口：$ETH_MODE / $ETH_PHY / $ETH_SPEED / compatible=$ETH_COMPATIBLE / internal_phy=$ETH_INTERNAL_PHY / irq=$ETH_IRQ"
           echo "  $NOTE_ETH"
           echo "  电源键：key_code=$KEYPAD_KEY_CODE($KEYPAD_KEY_CODE_DEC) / key_name=$KEYPAD_KEY_NAME / key_pin=$KEYPAD_KEY_PIN"
@@ -1056,6 +1138,7 @@ jobs:
           echo "  板型标识 $BOARD_DT_ID 已与设备只读对上，不改"
 
           echo "===== 5. 系统身份 ====="
+          echo "  第 36 版：身份属性同样已在 2.5 段落到产品配置；下面 system.prop 循环仅作兼容"
           for f in device/khadas/hertz/system.prop device/khadas/common/products/mbox/system.prop; do
             edit "$f" prop ro.build.characteristics "$TARGET_CHARACTERISTICS"
             edit "$f" prop ro.board.platform "$TARGET_BOARD_PLATFORM"
@@ -1095,6 +1178,15 @@ jobs:
           for f in $(find device/khadas -name updater-script -type f 2>/dev/null | head -5); do
             edit "$f" off "write_bootloader_image" -
             edit "$f" off "format tee" -
+          done
+          echo "  第 36 版：动态定位刷机脚本模板，不再按猜的路径逐个扑空"
+          for f in $(find device/khadas vendor/amlogic -type f \
+                     \( -name 'flash-all.sh' -o -name 'updater-script' \) 2>/dev/null); do
+            echo "  刷机模板：$f"
+            edit "$f" off "fastboot erase env" -
+            edit "$f" off "fastboot erase param" -
+            edit "$f" off "fastboot erase tee" -
+            edit "$f" off "write_bootloader_image" -
           done
           echo "  $NOTE_RED"
 
@@ -1216,6 +1308,25 @@ jobs:
           left=$(find prebuilts/abi-dumps -name 'libstagefright_soft_amrnbenc.so.lsdump*' 2>/dev/null | wc -l)
           echo "该库剩余参考 dump：$left 份（应为 0）"
           if [ "$left" != 0 ]; then echo "VNDK 参考 dump 没拆干净"; fail=1; fi
+          echo "===== 第 36 版：固件与属性接入编译系统硬验 ====="
+          PM=device/khadas/hertz/hertz.mk
+          if [ ! -f "$PM" ]; then
+            PM=$(grep -rl "PRODUCT_NAME\|PRODUCT_DEVICE" device/khadas/hertz \
+                 --include='*.mk' 2>/dev/null | head -1)
+          fi
+          if [ -z "$PM" ] || [ ! -f "$PM" ]; then
+            echo "缺失产品配置文件"; fail=1
+          else
+            c=$(grep -c 'sd8897_uapsta.bin' "$PM")
+            echo "产品配置 $PM 里固件拷贝条目数：$c（应 >= 2）"
+            [ "$c" -ge 2 ] || { echo "错误：固件没登记进拷贝清单"; fail=1; }
+            for chk in 'wifi.interface=wlan0' 'persist.bluetooth.has_bleremote=1' \
+                       'ro.build.characteristics=mbx,nosdcard'; do
+              if grep -qF "$chk" "$PM"; then echo "OK   $chk"; else echo "错误：缺 $chk"; fail=1; fi
+            done
+          fi
+          need device/khadas/hertz/firmware/mrvl/sd8897_uapsta.bin
+          need device/khadas/hertz/firmware/mrvl/sdio8897_sdio_combo.bin
           echo "===== 空间 ====="
           df -h
           if [ "$fail" != 0 ]; then
@@ -1293,6 +1404,63 @@ jobs:
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
           date -u '+命令返回(UTC) %F %T'
 
+          # ---- 第 36 版编译后修正：编译期才生成的刷机脚本 / zip 内条目 ----
+          # 第 34 版补丁在编译前去找 out/target/product/hertz/flash-all.sh，那时它还没生成；
+          # 第 34 版注释掉的 updater-script 又被编译系统重新生成覆盖，所以成品里擦除行仍在。
+          PROD="out/target/product/${TARGET_PRODUCT}"
+          echo "===== 第 36 版编译后修正（刷机脚本擦除红线）====="
+          patch_off() {
+            python3 -c '
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding="utf8", errors="replace").read()
+          out, n = [], 0
+          keys = ("fastboot erase env", "fastboot erase param", "fastboot erase tee",
+                  "write_bootloader_image", "format tee")
+          for L in s.splitlines():
+              t = L.lstrip()
+              if t.startswith("#") or t.startswith("::") or not any(k in L for k in keys):
+                  out.append(L)
+                  continue
+              pref = ":: " if p.lower().endswith(".bat") else "# "
+              out.append(pref + L)
+              n += 1
+          if n:
+              sep = "\r\n" if p.lower().endswith(".bat") else "\n"
+              open(p, "w", encoding="utf8", newline="").write(sep.join(out) + sep)
+              print("  已注释 %s 的 %d 行" % (p, n))
+          else:
+              print("  无需改动 %s" % p)
+          ' "$1"
+          }
+          for f in "$PROD/flash-all.sh" "$PROD/flash-all.bat" \
+                   "$PROD"/obj/PACKAGING/target_files_intermediates/*/META-INF/com/google/android/updater-script; do
+            [ -f "$f" ] && patch_off "$f"
+          done
+          # zip 内条目：这两个包都没有整体签名块，直接替换同名条目不破签名
+          fix_zip_entry() {
+            local z="$1" e="$2" t zabs rc
+            [ -f "$z" ] || return 0
+            zabs=$(readlink -f "$z")
+            unzip -l "$zabs" "$e" >/dev/null 2>&1 || { echo "  $z 里没有 $e，跳过"; return 0; }
+            t=$(mktemp -d)
+            ( cd "$t" && unzip -q -o "$zabs" "$e" && patch_off "$e" && zip -q "$zabs" "$e" )
+            rc=$?
+            rm -rf "$t"
+            if [ "$rc" = 0 ]; then echo "  已修正 $z 内 $e"
+            else echo "  !! 修正失败：$z 内 $e（请看上面报错，别直接刷机）"; fi
+          }
+          for z in "$PROD"/*-fastboot-flashall-*.zip; do
+            [ -f "$z" ] || continue
+            fix_zip_entry "$z" flash-all.sh
+            fix_zip_entry "$z" flash-all.bat
+          done
+          for z in "$PROD"/*-ota-*.zip; do
+            [ -f "$z" ] || continue
+            fix_zip_entry "$z" META-INF/com/google/android/updater-script
+          done
+          echo "===== 第 36 版编译后修正完成 ====="
+
           # ---- 第 31 版 B 主线：补上游漏掉的 odm 软链，重跑 aml_image_v2_packer ----
           # 第 30 版日志实证：packer 一路打完 DDR/UBOOT/dt/boot/bootloader/logo/dtbo，
           # 轮到 [PARTITION, odm] 报 failed to open source file 后 Image pack FAILED，
@@ -1341,6 +1509,23 @@ jobs:
             fi
           else
             echo "conf / packer / upgrade 不齐，跳过重打包，交给 A 兜底"
+          fi
+
+          echo "===== 第 36 版：固件是否真进了镜像 ====="
+          FW_SEEN=0
+          for f in "$PROD/system.img" "$PROD/vendor.img"; do
+            [ -f "$f" ] || continue
+            if grep -a -q "sd8897_uapsta.bin" "$f"; then
+              echo "  命中固件名：$f"
+              FW_SEEN=1
+            else
+              echo "  未命中固件名：$f"
+            fi
+          done
+          if [ "$FW_SEEN" = 0 ]; then
+            echo "!! 警告：两个镜像里都没搜到固件名，固件可能仍没进包，先别刷机"
+          else
+            echo "  固件已被编进镜像（第 35 版静默跳过问题已解除）"
           fi
 
           IMG="out/target/product/${TARGET_PRODUCT}/update.img"
