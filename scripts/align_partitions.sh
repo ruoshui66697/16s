@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# M16S 分区对齐 · 第 6 版（第一轮）
-# 仓库路径：/scripts/align_partitions.sh（整份覆盖第 5 版）
+# M16S 分区对齐 · 第 7 版（第二轮）
+# 仓库路径：/scripts/align_partitions.sh（整份覆盖第 6 版）
 # 只在云编译的临时源码树里跑，不改我们仓库、不碰设备、不写启动层
 #
 # 第 2 版：配置路径从 device/hertz/hertz 改回
@@ -29,6 +29,13 @@
 #   3. system 镜像尺寸上限 1610612736（1536 MiB）保持不变，与
 #      上游 32 位分区表及本地已编译包一致。
 #   4. 分区表结构、dtb 格式、板型标识、编译参数、出包链路一律不重写。
+# 第 7 版（第二轮，补设备树硬件参数）：
+#   逐项对照本机 3.14 板参实测值与上游 4.9 设备树源码，确认只有无线上电脚不同：
+#   本机 (bank=36, 全局GPIO=51) 即 GPIODV_2；上游参考板写 GPIOX_6(85)。
+#   上游 4.9 内核 CONFIG_AMLOGIC_WIFI=y，wifi_dt.c 会读 power_on_pin 给芯片上电，
+#   故把 power_on_pin 改成 GPIODV_2；改前改后打印，找不到则停在编译之前。
+#   内存 <0x0100000 0x7ff00000>、无线中断脚 GPIOX_7(86)、蓝牙复位脚 GPIOX_17(96)、
+#   指示灯 GPIODV_24(73)、SDIO 总线与网口 rmii 均与本机一致，不改。
 # ============================================================
 set -e
 cd "${WORK:-/mnt/work}"
@@ -179,6 +186,28 @@ for DTSI in $DTSIS; do
 done
 echo "回退基线：$PART_COUNT_DEVICE 个块分区 / 设备树节点 11 项；本次上游目标：${BUILT_DT_PARTITIONS:-17} 个块节点 + 固定 3 条 = 20 条"
 echo "${NOTE_PART_OFFSET:-其余分区偏移/尺寸原文未取到，不做结构性重写}"
+
+echo "===== 第 7 版：设备树硬件参数补丁（本机实测对齐，只改不同的一项）====="
+echo "  已核对一致、不改：内存 <0x0100000 0x7ff00000>、无线中断脚 GPIOX_7(86)、"
+echo "  蓝牙复位脚 GPIOX_17(96)、指示灯 GPIODV_24(73)、SDIO reg<0xd0070000 0x2000>"
+echo "  irq<0 216 4> f_max 200MHz card_type=3、网口 phy-mode=rmii"
+python3 - <<'PY'
+import glob, re
+files = sorted(glob.glob('common/arch/*/boot/dts/amlogic/*.dts'))
+hits = 0
+for p in files:
+    s = open(p, encoding='utf8', errors='replace').read()
+    m = re.search(r'power_on_pin\s*=\s*<&gpio\s+GPIOX_6\s+GPIO_ACTIVE_HIGH\s*>', s)
+    if not m:
+        continue
+    new = 'power_on_pin = <&gpio GPIODV_2 GPIO_ACTIVE_HIGH>'
+    s = s[:m.start()] + new + s[m.end():]
+    open(p, 'w', encoding='utf8').write(s)
+    print('  已改 %s 无线上电脚：GPIOX_6(85) -> GPIODV_2(51)' % p)
+    hits += 1
+if hits == 0:
+    raise SystemExit('未找到上游无线上电脚 power_on_pin=GPIOX_6，停在编译之前（不猜数）')
+PY
 
 echo "===== 红线复核 ====="
 echo "bootloader / tee / key 分区镜像：一律不写，脚本未生成任何此类文件"
