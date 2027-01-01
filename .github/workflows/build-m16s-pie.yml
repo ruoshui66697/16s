@@ -1486,7 +1486,7 @@ jobs:
                   print('  boot.img 没有 ANDROID! 头'); ok = False
               else:
                   ksz, kaddr = struct.unpack_from('<II', b, 8)
-                  page = struct.unpack_from('<I', b, 40)[0]
+                  page = struct.unpack_from('<I', b, 36)[0]  # 36=page_size（40 是 header_version）
                   k = b[page:page + ksz]
                   try:
                       img = gzip.decompress(k) if k[:2] == b'\x1f\x8b' else k
