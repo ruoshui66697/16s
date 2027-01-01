@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================
-# M16S 分区对齐 · 第 7 版（第二轮）
-# 仓库路径：/scripts/align_partitions.sh（整份覆盖第 6 版）
+# M16S 分区对齐 · 第 8 版（第三轮）
+# 仓库路径：/scripts/align_partitions.sh（整份覆盖第 7 版）
+#
+# 第 8 版（第三轮：配合 64 位内核 + 修设备树空间不足）：
+#   1. 根分区号来源按 ANDROID_BUILD_TYPE 选分区表：64 位用
+#      partition_mbox_normal_P_64.dtsi（两份名单顺序一致，system 均在 part-13）。
+#   2. 设备树尾部补 16KB 空白：给 common/scripts/Makefile.lib 追加
+#      DTC_FLAGS += -p 0x4000；老引导往设备树写 BL31 保留内存时不再报
+#      libfdt fdt_setprop(): FDT_ERR_NOSPACE。
+#   3. 无线上电脚补丁沿用覆盖 arch/arm 与 arch/arm64 两份设备树源码。
+#   其余对齐动作、五项开关、红线复核逐字保留。
 # 只在云编译的临时源码树里跑，不改我们仓库、不碰设备、不写启动层
 #
 # 第 2 版：配置路径从 device/hertz/hertz 改回
@@ -129,6 +138,10 @@ if [ -f "$BC" ]; then
   # 启动程序固定 3 条：bootloader / reserved / env（本机与上游一致）
   FIXED_PARTS=3
   SRC_DTSI="$D/partition_mbox_normal_P_32.dtsi"
+  if [ "${ANDROID_BUILD_TYPE:-}" = 64 ] && [ -f "$D/partition_mbox_normal_P_64.dtsi" ]; then
+    SRC_DTSI="$D/partition_mbox_normal_P_64.dtsi"
+  fi
+  echo "  根分区号来源分区表：$SRC_DTSI（ANDROID_BUILD_TYPE=${ANDROID_BUILD_TYPE:-32}）"
   if [ ! -f "$SRC_DTSI" ]; then
     echo "没找到 $SRC_DTSI，无法计算 system 分区号，停在编译之前"
     exit 1
@@ -172,7 +185,7 @@ PY
   echo "-- 内核位数开关："
   grep -nE "KERNEL_A32_SUPPORT|ANDROID_BUILD_TYPE" device/khadas/hertz/hertz.mk "$BC" | head -10 || echo "  无"
   echo "  说明：data 占剩余空间，尺寸上限不决定实际刷入位置；"
-  echo "        分区号按上游 32 位分区表自动算出，脚本不猜数、不写启动层。"
+  echo "        分区号按当前位数的上游分区表自动算出，脚本不猜数、不写启动层。"
 else
   echo "没找到 $BC，停在编译之前"
   exit 1
@@ -208,6 +221,20 @@ for p in files:
 if hits == 0:
     raise SystemExit('未找到上游无线上电脚 power_on_pin=GPIOX_6，停在编译之前（不猜数）')
 PY
+
+echo "===== 第 8 版：设备树尾部补空白（修老引导写保留内存报空间不足）====="
+MKLIB=common/scripts/Makefile.lib
+if [ ! -f "$MKLIB" ]; then
+  echo "没找到 $MKLIB，设备树余量补丁未落，停在编译之前"
+  exit 1
+fi
+if grep -q "M16S_DTB_PAD" "$MKLIB"; then
+  echo "  余量补丁已在：$MKLIB"
+else
+  printf '\n# M16S_DTB_PAD: 老引导写 BL31 保留内存需要尾部空白，追加 16KB\nDTC_FLAGS += %s\n' "${DTB_PAD_FLAGS:--p 0x4000}" >> "$MKLIB"
+  echo "  已给 $MKLIB 追加 DTC_FLAGS += ${DTB_PAD_FLAGS:--p 0x4000}（每份设备树尾部 16KB 空白）"
+fi
+grep -n "M16S_DTB_PAD\|DTC_FLAGS += -p" "$MKLIB" | tail -4
 
 echo "===== 红线复核 ====="
 echo "bootloader / tee / key 分区镜像：一律不写，脚本未生成任何此类文件"
