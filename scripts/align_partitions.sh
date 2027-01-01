@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
-# M16S 分区对齐 · 第 5 版
-# 放的位置：仓库 /scripts/align_partitions.sh（覆盖第 4 版）
+# M16S 分区对齐 · 第 6 版（第一轮）
+# 仓库路径：/scripts/align_partitions.sh（整份覆盖第 5 版）
 # 只在云编译的临时源码树里跑，不改我们仓库、不碰设备、不写启动层
 #
 # 第 2 版：配置路径从 device/hertz/hertz 改回
@@ -18,8 +18,17 @@
 #   3. 补上启动契约说明：原厂 bootargs 是 rootfstype=ramfs，没有
 #      root=/dev/mmcblk0pXX；p18 -> p11 只是把成品参数对齐到设备布局，
 #      不是复刻原厂启动方式。
-# 第 5 版（方案 A 定案）：逻辑逐字未动，仅把基线版本对齐到第 3 版；
-#   第 3 版基线保留全部 PART_ 键名与取值，本脚本无需任何改动。
+# 第 5 版（方案 A 定案）：逻辑逐字未动，仅把基线版本对齐到第 3 版。
+# 第 6 版（第一轮，走上游 20 分区原生布局）：
+#   1. 恢复上游 20 分区需要的五个分区开关（vendor/odm/product/metadata/dtbo），
+#      不再因为它们与本机 14 分区回退基线不同而关掉。
+#   2. 撤掉把根分区号硬改成 p11 的动作；改为从上游 32 位分区表源码里
+#      自动数出 system 排第几个块分区，再加上启动程序固定的 3 条
+#      （bootloader/reserved/env），算出实际根分区号并写入配置。
+#      解析不到就停在编译之前报错，不猜数。
+#   3. system 镜像尺寸上限 1610612736（1536 MiB）保持不变，与
+#      上游 32 位分区表及本地已编译包一致。
+#   4. 分区表结构、dtb 格式、板型标识、编译参数、出包链路一律不重写。
 # ============================================================
 set -e
 cd "${WORK:-/mnt/work}"
@@ -40,17 +49,18 @@ PART_COUNT_DEVICE=${PART_COUNT_DEVICE:-14}
 PART_ROOT_DEVICE=${PART_ROOT_DEVICE:-/dev/mmcblk0p11}
 BUILT_ROOT_BOOTARGS=${BUILT_ROOT_BOOTARGS:-/dev/mmcblk0p18}
 
-echo "===== 对齐口径（来自设备只读结果 + 板参基线）====="
-echo "$PART_COUNT_DEVICE 个块分区；设备侧 partitions 节点 11 项（part-0 ~ part-10）"
+echo "===== 对齐口径（回退基线为设备 14 分区；本次编译目标为上游 20 分区）====="
+echo "回退基线：$PART_COUNT_DEVICE 个块分区；设备侧 partitions 节点 11 项（part-0 ~ part-10）"
+echo "本次目标：上游 17 个块分区节点 + 固定 3 条 = 20 条分区（vendor/odm/product/metadata 齐备）"
 echo "system 1.5G($SYS_SIZE) / cache 768M($CACHE_SIZE) / data 占剩余 / 启动层与密钥分区不写镜像"
-echo "设备块分区映射：$PART_MAP"
+echo "设备回退基线映射：$PART_MAP"
 echo "${NOTE_PART_MASK:-设备树里没有 mask 节点，不编造 mask 值}"
 
 D=common/arch/arm/boot/dts/amlogic
 DTSIS="$D/partition_mbox_normal_P_32.dtsi $D/partition_mbox_normal_P_64.dtsi"
 BC=device/khadas/hertz/BoardConfig.mk
 
-echo "===== 第 4 版：14 块分区完整原文核对（只对照，不重写）====="
+echo "===== 第 4 版：14 块分区完整原文核对（回退基线，只对照，不重写）====="
 if [ -n "${PART_TABLE:-}" ]; then
   printf '%s\n' "$PART_TABLE" | tr ';' '\n' | sed 's/^/  设备 /'
 else
@@ -94,38 +104,58 @@ open(p, 'w', encoding='utf8').write(s)
 PY
 done
 
-# 上游参考板把新布局分区开关全开着，跟这台机器的老布局对不上，关掉
+# 上游 20 分区布局需要这些分区开关全开；第 5 版为迁就本机 14 分区关掉了，本版恢复
 if [ -f "$BC" ]; then
   for k in BOARD_USES_VENDORIMAGE BOARD_USES_ODMIMAGE BOARD_USES_PRODUCTIMAGE \
            BOARD_USES_METADATA_PARTITION BOARD_INCLUDE_RECOVERY_DTBO; do
     if grep -q "^[[:space:]]*$k[[:space:]]*:=" "$BC"; then
-      sed -i -E "s|^[[:space:]]*$k[[:space:]]*:=.*|$k := false|" "$BC"
-      echo "  已关 $k"
+      sed -i -E "s|^[[:space:]]*$k[[:space:]]*:=.*|$k := true|" "$BC"
+      echo "  已开 $k"
+    else
+      echo "  提示：$BC 里没有 $k，保持原样"
     fi
   done
   sed -i -E "s|^BOARD_SYSTEMIMAGE_PARTITION_SIZE[[:space:]]*:=.*|BOARD_SYSTEMIMAGE_PARTITION_SIZE := 1610612736|" "$BC"
   echo "  已调 system 镜像尺寸上限到 1536 MiB"
 
-  echo "===== 第 3 版：根分区号对齐（只改有实证的这一项）====="
-  # 第 31 版成品实测 /dev/mmcblk0p18；设备只读确认 system=p11
-  OLD=$(printf '%s' "$BUILT_ROOT_BOOTARGS" | sed 's|.*/||')
-  NEW=$(printf '%s' "$PART_ROOT_DEVICE" | sed 's|.*/||')
-  echo "  目标：$OLD -> $NEW"
-  echo "  注意：${NOTE_BOOTARGS:-原厂 bootargs 没有 root= 参数}"
-  python3 - "$BC" "device/khadas/hertz/hertz.mk" "$OLD" "$NEW" <<'PY'
-import sys, os
-files, old, new = sys.argv[1:-2], sys.argv[-2], sys.argv[-1]
+  echo "===== 第 6 版：根分区号按上游分区表自动计算 ====="
+  # 启动程序固定 3 条：bootloader / reserved / env（本机与上游一致）
+  FIXED_PARTS=3
+  SRC_DTSI="$D/partition_mbox_normal_P_32.dtsi"
+  if [ ! -f "$SRC_DTSI" ]; then
+    echo "没找到 $SRC_DTSI，无法计算 system 分区号，停在编译之前"
+    exit 1
+  fi
+  TARGET_PART=$(python3 - "$SRC_DTSI" "$FIXED_PARTS" <<'PY'
+import re, sys
+p, fixed = sys.argv[1], int(sys.argv[2])
+s = open(p, encoding='utf8', errors='replace').read()
+m = re.search(r'part-(\d+)\s*=\s*<&system\s*>', s)
+if not m:
+    sys.exit(2)
+idx = int(m.group(1))
+print('p%d' % (fixed + idx + 1))
+PY
+  ) || { echo "未能从 $SRC_DTSI 解析出 system 序号，停在编译之前（不猜数）"; exit 1; }
+
+  echo "  上游 system 块节点序号 + 固定 $FIXED_PARTS 条 => 目标 $TARGET_PART"
+  echo "  注意：${NOTE_BOOTARGS:-原厂 bootargs 没有 root= 参数}；原厂那套是回退基线，不是本次目标"
+  echo "  上游源码原值 ${BUILT_ROOT_BOOTARGS:-/dev/mmcblk0p18}、回退基线 ${PART_ROOT_DEVICE:-/dev/mmcblk0p11} 都不再硬写"
+  python3 - "$BC" "device/khadas/hertz/hertz.mk" "$TARGET_PART" <<'PY'
+import sys, os, re
+files, target = sys.argv[1:-1], sys.argv[-1]
 hit = 0
 for p in files:
     if not os.path.isfile(p):
         continue
     s = open(p, encoding='utf8', errors='replace').read()
-    if old in s:
-        open(p, 'w', encoding='utf8').write(s.replace(old, new))
-        print('  已改 %s 里的 %s -> %s' % (p, old, new))
+    new, n = re.subn(r'mmcblk0p\d+', 'mmcblk0' + target, s)
+    if n:
+        open(p, 'w', encoding='utf8').write(new)
+        print('  已改 %s 里 %d 处分区号 -> mmcblk0%s' % (p, n, target))
         hit += 1
 if not hit:
-    print('  未在任何配置里找到 %s（正常：分区号可能由设备树 bootargs 决定），打印不硬改' % old)
+    print('  未在任何配置里找到 mmcblk0pXX（可能由设备树 bootargs 决定），打印核对不硬改')
 PY
   echo "===== 只打印不硬改的两项（避免猜数）====="
   echo "-- userdata 镜像尺寸上限（当前值）："
@@ -135,7 +165,7 @@ PY
   echo "-- 内核位数开关："
   grep -nE "KERNEL_A32_SUPPORT|ANDROID_BUILD_TYPE" device/khadas/hertz/hertz.mk "$BC" | head -10 || echo "  无"
   echo "  说明：data 占剩余空间，尺寸上限不决定实际刷入位置；"
-  echo "        分区号除上面这一处外沿用原厂 U-Boot 契约，脚本不猜、不硬改。"
+  echo "        分区号按上游 32 位分区表自动算出，脚本不猜数、不写启动层。"
 else
   echo "没找到 $BC，停在编译之前"
   exit 1
@@ -147,7 +177,7 @@ for DTSI in $DTSIS; do
   echo "-- $DTSI"
   grep -E "pname =|size =|parts =" "$DTSI"
 done
-echo "设备侧：$PART_COUNT_DEVICE 个块分区 / 设备树节点 11 项；成品实测新布局 $BUILT_DT_PARTITIONS 项"
+echo "回退基线：$PART_COUNT_DEVICE 个块分区 / 设备树节点 11 项；本次上游目标：${BUILT_DT_PARTITIONS:-17} 个块节点 + 固定 3 条 = 20 条"
 echo "${NOTE_PART_OFFSET:-其余分区偏移/尺寸原文未取到，不做结构性重写}"
 
 echo "===== 红线复核 ====="
