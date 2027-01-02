@@ -12,6 +12,9 @@
 #      原工作流只改了 BoardConfig.mk 里没人读的 WIFI_MOUDLE，导致 wlan_9377.ko 照编并
 #      生成开机加载脚本抢接管。本版编译前同时改 hertz.mk、Kernel.mk、wifi.mk 与
 #      defconfig，编译后自检高通 .ko 不在包内、通用驱动四项开关就位。
+#   第 37 版补 1（首跑 52% 停在内核编译）：上游 iw7027_bl.c 在 len=0 时把 -1
+#      传给 memcpy，GCC 6.3.1 报 stringop-overflow 溢出告警，内核 -Werror 直接判错。
+#      编译前给该函数加长度守卫，并把这类告警降为警告，不改任何驱动正常行为。
 #   引导件白名单跳过、分区对齐、方案 A 驱动与固件、红线均不变。
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -1064,6 +1067,33 @@ jobs:
           printf '    defconfig 高通 ath10k -> '
           grep -h -E '^CONFIG_ATH10K(_PCI)?[=my]' $KCFG_FILES 2>/dev/null | wc -l
 
+          echo "===== 1.6 64 位内核编译告警修正（背光驱动长度守卫）====="
+          # 上游 iw7027_bl.c 的 iw7027_wregs() 收到 len=0 时会把 -1 传给 memcpy，
+          # GCC 6.3.1 静态分析判成 18446744073709551615 字节溢出，内核 -Werror 令编译失败。
+          # 只补长度守卫挡住非法长度，正常背光写入路径完全不变。
+          LDIM_C="$WORK/common/drivers/amlogic/media/vout/backlight/aml_ldim/iw7027_bl.c"
+          if [ -f "$LDIM_C" ]; then
+            python3 - "$LDIM_C" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf8', errors='replace').read()
+          anchor = '\tunsigned char tbuf[30];\n\tint ret;\n\n\ttbuf[0] = NORMAL_MSG | BLOCK_DATA | IW7027_DEV_ADDR;'
+          guard = '\tunsigned char tbuf[30];\n\tint ret;\n\n\tif (len <= 0 || len > 26)\n\t\treturn -1;\n\n\ttbuf[0] = NORMAL_MSG | BLOCK_DATA | IW7027_DEV_ADDR;'
+          if anchor in s:
+              s = s.replace(anchor, guard, 1)
+              open(p, 'w', encoding='utf8').write(s)
+              print('  已给 iw7027_wregs 加长度守卫')
+          elif 'if (len <= 0 || len > 26)' in s:
+              print('  长度守卫已存在，跳过')
+          else:
+              print('  错误：iw7027_bl.c 锚点没匹配，停在编译之前')
+              sys.exit(1)
+          PY
+          else
+            echo "  错误：缺 iw7027_bl.c，停在编译之前"; exit 1
+          fi
+          grep -q 'if (len <= 0 || len > 26)' "$LDIM_C" || { echo "  守卫没落地"; exit 1; }
+
           echo "===== 2. 自备固件放置（Base64 文本还原）====="
           echo "  $NOTE_FW_SAME"
           echo "  $WIFI_FW_1($WIFI_FW_1_SIZE, $WIFI_FW_1_SHA256)"
@@ -1433,6 +1463,9 @@ jobs:
           export PATH="$HOME/bin:$PATH"
           # 第 37 版：保底把 64 位开关传进编译（soong_ui / make 都会继承）
           export ANDROID_BUILD_TYPE=64
+          # 第 37 版补 1：老编译器对上游驱动的 stringop-overflow 误报降为警告，
+          # 与 1.6 段的长度守卫双保险，避免内核编译被 -Werror 中途打断
+          export KCFLAGS="-Wno-error=stringop-overflow"
           # 第 8 版补 1：关掉语言环境，老分词工具在新系统上会因此崩溃
           export LC_ALL=C
           # 第 10 版：分词工具（flex）= 把描述文件转成代码的小工具
