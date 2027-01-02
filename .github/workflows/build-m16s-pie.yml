@@ -22,6 +22,11 @@
 #      已有同样写法），并把这一类告警降为警告；只影响调试打印取值，不改传输判断与 USB 行为。
 #   第 37 版补 3（第三跑 52% 停在内核编译）：补 2 的赋值语句插在变量声明列表中间，
 #      内核按老 C 语言规矩不接受「声明和代码混写」；已把赋值挪到全部声明结束之后。
+#   第 37 版补 4（第四跑 92% 停在组件安装、编译后自检判红）：上游 bootctrl 的
+#      Android.mk 附带拷贝命令写死 32 位 product/lib/hw，64 位下组件在
+#      product/lib64/hw，拷贝报文件不存在使编译在 92% 停住；编译前把源路径
+#      改为 64 位并补一份到 vendor/lib64/hw。同时修正编译后自检的内核位数
+#      比较：原取 8 字节与 4 字节 ARM64 标记比，永远不等，改为取 4 字节。
 #   引导件白名单跳过、分区对齐、方案 A 驱动与固件、红线均不变。
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -1131,6 +1136,46 @@ jobs:
           fi
           python3 -c 'import sys; s=open(sys.argv[1],encoding="utf8",errors="replace").read(); sys.exit(0 if "\tint i;\n\n\tdeptsiz.d32 = 0;\n\n\tDWC_DEBUGPL" in s else 1)' "$OTG_C" || { echo "  初值没落地"; exit 1; }
 
+          echo "===== 1.8 64 位安装路径修正（bootctrl 组件附带拷贝）====="
+          # 上游 hardware/amlogic/bootctrl/Android.mk 第 155~158 行的
+          # LOCAL_POST_INSTALL_CMD 写死 32 位路径 product/lib/hw；
+          # 64 位构建下组件装在 product/lib64/hw，老路径下没有该文件，
+          # 拷贝失败会让编译在 92% 停住。源路径改为 64 位，并补一份到
+          # vendor/lib64/hw 供 64 位系统加载；仅改附带拷贝，不改组件功能。
+          BC_MK="$WORK/hardware/amlogic/bootctrl/Android.mk"
+          if [ -f "$BC_MK" ]; then
+            python3 - "$BC_MK" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf8', errors='replace').read()
+          anchor = (
+            'LOCAL_POST_INSTALL_CMD := \\\n'
+            '  $(hide) mkdir -p $(PRODUCT_OUT)/product/lib/hw && \\\n'
+            '  mkdir -p $(PRODUCT_OUT)/vendor/lib/hw && \\\n'
+            '  cp $(PRODUCT_OUT)/product/lib/hw/bootctrl.amlogic.so $(PRODUCT_OUT)/vendor/lib/hw/bootctrl.default.so'
+          )
+          fixed = (
+            'LOCAL_POST_INSTALL_CMD := \\\n'
+            '  $(hide) mkdir -p $(PRODUCT_OUT)/vendor/lib/hw && \\\n'
+            '  mkdir -p $(PRODUCT_OUT)/vendor/lib64/hw && \\\n'
+            '  cp $(PRODUCT_OUT)/product/lib64/hw/bootctrl.amlogic.so $(PRODUCT_OUT)/vendor/lib/hw/bootctrl.default.so && \\\n'
+            '  cp $(PRODUCT_OUT)/product/lib64/hw/bootctrl.amlogic.so $(PRODUCT_OUT)/vendor/lib64/hw/bootctrl.default.so'
+          )
+          if anchor in s:
+              s = s.replace(anchor, fixed, 1)
+              open(p, 'w', encoding='utf8').write(s)
+              print('  已把 bootctrl 附带拷贝改为 64 位路径')
+          elif fixed in s:
+              print('  bootctrl 64 位路径已存在，跳过')
+          else:
+              print('  错误：bootctrl/Android.mk 锚点没匹配，停在编译之前')
+              sys.exit(1)
+          PY
+          else
+            echo "  错误：缺 bootctrl/Android.mk，停在编译之前"; exit 1
+          fi
+          grep -q 'cp $(PRODUCT_OUT)/product/lib64/hw/bootctrl.amlogic.so' "$BC_MK" || { echo "  64 位路径没落地"; exit 1; }
+
           echo "===== 2. 自备固件放置（Base64 文本还原）====="
           echo "  $NOTE_FW_SAME"
           echo "  $WIFI_FW_1($WIFI_FW_1_SIZE, $WIFI_FW_1_SHA256)"
@@ -1590,8 +1635,8 @@ jobs:
                       img = gzip.decompress(k) if k[:2] == b'\x1f\x8b' else k
                   except Exception:
                       img = k
-                  magic = img[0x38:0x40] if len(img) > 0x40 else b''
-                  print('  内核 %d 字节，64 位标记 %r（应为 ARM\\x64）' % (ksz, magic))
+                  magic = img[0x38:0x3c] if len(img) > 0x3c else b''
+                  print('  内核 %d 字节，64 位标记 %r（应为 ARMd，即 64 位标记）' % (ksz, magic))
                   if magic != b'ARM\x64': ok = False
           if not os.path.isfile(dt):
               print("  缺 dt.img"); ok = False
