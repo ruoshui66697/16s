@@ -1251,9 +1251,36 @@ jobs:
           echo "  开关 ANDROID_BUILD_TYPE=$ANDROID_BUILD_TYPE；KERNEL_A32_SUPPORT 不得置 true"
           [ "$ANDROID_BUILD_TYPE" = 64 ] || { echo "错误：64 位开关没生效，停在编译之前"; exit 1; }
           [ "$BOARD_KERNEL_BITS" = 64 ] || { echo "错误：板参位数不是 64，停在编译之前"; exit 1; }
-          if grep -q "^[[:space:]]*KERNEL_A32_SUPPORT[[:space:]]*:=[[:space:]]*true" device/khadas/hertz/hertz.mk; then
-            echo "错误：KERNEL_A32_SUPPORT=true 会把内核拉回 32 位，停在编译之前"; exit 1
-          fi
+          # 上游把 KERNEL_A32_SUPPORT := true 放在 ifneq ($(ANDROID_BUILD_TYPE), 64)
+          # 条件块内，64 位下根本不执行；先剔除该块再查其余生效行，避免文本误判
+          python3 - <<'PY'
+          import os, re
+          p = 'device/khadas/hertz/hertz.mk'
+          lines = open(p, encoding='utf8', errors='replace').read().splitlines()
+          out, depth, skipping = [], 0, False
+          for L in lines:
+              s = L.strip()
+              if skipping:
+                  if re.match(r'^if(eq|neq|def|ndef)\b', s):
+                      depth += 1
+                  elif s == 'endif' or s.startswith('endif '):
+                      if depth == 0:
+                          skipping = False
+                      else:
+                          depth -= 1
+                  continue
+              if re.match(r'^ifneq\s*\(\s*\$\(ANDROID_BUILD_TYPE\)\s*,\s*64\s*\)', s):
+                  skipping = True
+                  depth = 0
+                  continue
+              out.append(L)
+          bad = [L for L in out if re.match(r'^\s*KERNEL_A32_SUPPORT\s*[:?]?=\s*true', L)]
+          if bad or os.environ.get('KERNEL_A32_SUPPORT') == 'true':
+              print('错误：64 位条件下 KERNEL_A32_SUPPORT 仍为 true（%d 行）' % len(bad))
+              raise SystemExit(1)
+          print('  已确认：64 位条件下 KERNEL_A32_SUPPORT 未被置 true')
+          PY
+          if [ "$?" != 0 ]; then echo "错误：KERNEL_A32_SUPPORT=true 会把内核拉回 32 位，停在编译之前"; exit 1; fi
           echo "  设备树余量开关：$DTB_PAD_FLAGS（由分区对齐脚本落到 Makefile.lib）"
 
           echo "===== 8. 验收与剩余项 ====="
