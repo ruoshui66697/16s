@@ -27,6 +27,9 @@
 #      product/lib64/hw，拷贝报文件不存在使编译在 92% 停住；编译前把源路径
 #      改为 64 位并补一份到 vendor/lib64/hw。同时修正编译后自检的内核位数
 #      比较：原取 8 字节与 4 字节 ARM64 标记比，永远不等，改为取 4 字节。
+#   第 37 版补 5（第五跑 48% 日志截断、总日志归档 22 字节空包）：恢复后台每分钟
+#      把时间、内存、交换区、磁盘打印进日志流的心跳，用来区分内存耗尽与磁盘写满；
+#      并发、预算、清理清单与其余补丁一律不动，保持单一诊断变量。
 #   引导件白名单跳过、分区对齐、方案 A 驱动与固件、红线均不变。
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -1607,11 +1610,27 @@ jobs:
           # 有 -s INT 主动收工兜底，不会再出现 job 被抹掉或 22 字节归档。
           # 总时长约 4h12m，远小于 360 分钟硬上限；不取 5h。
           # -s INT 让 ninja 优雅停，-k 30 兜底；|| true 保证步骤不红。
+          # ---- 第 37 版补 5：后台每分钟把内存与磁盘打进日志流 ----
+          # 机器被掐断时没有「失败之后」的步骤，但服务端已即时留存每行输出；
+          # 只要网页步骤小日志还在，就能看到掐断前每分钟的资源曲线。
+          echo "===== 资源心跳启动（每分钟一行，直到编译命令返回）====="
+          (
+            while true; do
+              echo "心跳 $(date -u '+%F %T') | $(free -m | awk '/Mem:/{print "内存可用 "$7"MiB"}') | $(free -m | awk '/Swap:/{print "交换区已用 "$3"MiB"}') | $(df -h / | awk 'NR==2{print "根盘可用 "$4" 已用 "$5}') | $(df -h "$WORK" | awk 'NR==2{print "工作盘可用 "$4" 已用 "$5}')"
+              sleep 60
+            done
+          ) &
+          HEART_PID=$!
+          trap 'pkill -P "$HEART_PID" 2>/dev/null || true; kill "$HEART_PID" 2>/dev/null || true' EXIT
+
           echo "===== 第 32 版编译预算：14400 秒（4 小时）====="
           date -u '+预算开始(UTC) %F %T'
           timeout -k 30 -s INT 14400 bash build/soong/soong_ui.bash --make-mode -j4 otapackage || true
           echo "===== 编译命令已返回（可能是出包，也可能是预算到点优雅停）====="
           date -u '+命令返回(UTC) %F %T'
+          pkill -P "$HEART_PID" 2>/dev/null || true
+          kill "$HEART_PID" 2>/dev/null || true
+          trap - EXIT
 
           # ---- 第 37 版编译后自检：ARM64 内核 + 设备树尾部 16KB 余量 ----
           echo "===== 第 37 版：64 位内核与设备树余量自检 ====="
