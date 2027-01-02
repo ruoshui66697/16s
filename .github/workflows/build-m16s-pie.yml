@@ -18,8 +18,10 @@
 #   第 37 版补 2（次跑 52% 停在内核编译）：上游 dwc_otg_pcd_intr.c 的 complete_ep()
 #      在描述符 DMA / 普通传输两条分支未给 deptsiz 赋值就用于调试打印，
 #      GCC 6.3.1 aarch64 报 maybe-uninitialized，内核 -Werror 直接判错。
-#      编译前给 deptsiz.d32 补初值 0（源码自身第 2420 行已有同样写法），
-#      并把这一类告警降为警告；只影响调试打印取值，不改传输判断与 USB 行为。
+#      编译前在所有变量声明结束后给 deptsiz.d32 补初值 0（源码自身第 2420 行
+#      已有同样写法），并把这一类告警降为警告；只影响调试打印取值，不改传输判断与 USB 行为。
+#   第 37 版补 3（第三跑 52% 停在内核编译）：补 2 的赋值语句插在变量声明列表中间，
+#      内核按老 C 语言规矩不接受「声明和代码混写」；已把赋值挪到全部声明结束之后。
 #   引导件白名单跳过、分区对齐、方案 A 驱动与固件、红线均不变。
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -1103,21 +1105,22 @@ jobs:
           # 上游 dwc_otg_pcd_intr.c 的 complete_ep() 里，deptsiz 在描述符 DMA
           # 与普通传输分支未赋值，第 2495 行调试打印却使用 deptsiz.b.pktcnt；
           # GCC 6.3.1 aarch64 报 maybe-uninitialized，内核 -Werror 判错。
-          # 在声明后补 deptsiz.d32 = 0（源码第 2420 行已有同样写法），
-          # 只影响调试打印取值，不改变传输完成判断与 USB 行为。
+          # 在全部变量声明结束后补 deptsiz.d32 = 0（源码第 2420 行已有同样写法），
+          # 符合内核老 C 语言「声明在前、代码在后」规矩；只影响调试打印取值，
+          # 不改变传输完成判断与 USB 行为。
           OTG_C="$WORK/common/drivers/amlogic/usb/dwc_otg/310/dwc_otg_pcd_intr.c"
           if [ -f "$OTG_C" ]; then
             python3 - "$OTG_C" <<'PY'
           import sys
           p = sys.argv[1]
           s = open(p, encoding='utf8', errors='replace').read()
-          anchor = '\tdeptsiz_data_t deptsiz;\n\tdev_dma_desc_sts_t desc_sts;'
-          guard = '\tdeptsiz_data_t deptsiz;\n\tdeptsiz.d32 = 0;\n\tdev_dma_desc_sts_t desc_sts;'
+          anchor = '\tuint32_t byte_count = 0;\n\tint is_last = 0;\n\tint i;\n\n\tDWC_DEBUGPL'
+          guard = '\tuint32_t byte_count = 0;\n\tint is_last = 0;\n\tint i;\n\n\tdeptsiz.d32 = 0;\n\n\tDWC_DEBUGPL'
           if anchor in s:
               s = s.replace(anchor, guard, 1)
               open(p, 'w', encoding='utf8').write(s)
-              print('  已给 complete_ep 的 deptsiz 补初值 0')
-          elif '\tdeptsiz_data_t deptsiz;\n\tdeptsiz.d32 = 0;\n\tdev_dma_desc_sts_t desc_sts;' in s:
+              print('  已在声明结束后给 complete_ep 的 deptsiz 补初值 0')
+          elif '\tint i;\n\n\tdeptsiz.d32 = 0;\n\n\tDWC_DEBUGPL' in s:
               print('  deptsiz 初值已存在，跳过')
           else:
               print('  错误：dwc_otg_pcd_intr.c 锚点没匹配，停在编译之前')
@@ -1126,7 +1129,7 @@ jobs:
           else
             echo "  错误：缺 dwc_otg_pcd_intr.c，停在编译之前"; exit 1
           fi
-          grep -A1 'deptsiz_data_t deptsiz;' "$OTG_C" | grep -q 'deptsiz.d32 = 0;' || { echo "  初值没落地"; exit 1; }
+          python3 -c 'import sys; s=open(sys.argv[1],encoding="utf8",errors="replace").read(); sys.exit(0 if "\tint i;\n\n\tdeptsiz.d32 = 0;\n\n\tDWC_DEBUGPL" in s else 1)' "$OTG_C" || { echo "  初值没落地"; exit 1; }
 
           echo "===== 2. 自备固件放置（Base64 文本还原）====="
           echo "  $NOTE_FW_SAME"
