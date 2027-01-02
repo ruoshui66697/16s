@@ -15,6 +15,11 @@
 #   第 37 版补 1（首跑 52% 停在内核编译）：上游 iw7027_bl.c 在 len=0 时把 -1
 #      传给 memcpy，GCC 6.3.1 报 stringop-overflow 溢出告警，内核 -Werror 直接判错。
 #      编译前给该函数加长度守卫，并把这类告警降为警告，不改任何驱动正常行为。
+#   第 37 版补 2（次跑 52% 停在内核编译）：上游 dwc_otg_pcd_intr.c 的 complete_ep()
+#      在描述符 DMA / 普通传输两条分支未给 deptsiz 赋值就用于调试打印，
+#      GCC 6.3.1 aarch64 报 maybe-uninitialized，内核 -Werror 直接判错。
+#      编译前给 deptsiz.d32 补初值 0（源码自身第 2420 行已有同样写法），
+#      并把这一类告警降为警告；只影响调试打印取值，不改传输判断与 USB 行为。
 #   引导件白名单跳过、分区对齐、方案 A 驱动与固件、红线均不变。
 #
 # 第 20 版停在「没找到 build/make/core/board_config.mk」。查实：
@@ -1094,6 +1099,35 @@ jobs:
           fi
           grep -q 'if (len <= 0 || len > 26)' "$LDIM_C" || { echo "  守卫没落地"; exit 1; }
 
+          echo "===== 1.7 64 位内核编译告警修正（USB 驱动未初始化调试字段）====="
+          # 上游 dwc_otg_pcd_intr.c 的 complete_ep() 里，deptsiz 在描述符 DMA
+          # 与普通传输分支未赋值，第 2495 行调试打印却使用 deptsiz.b.pktcnt；
+          # GCC 6.3.1 aarch64 报 maybe-uninitialized，内核 -Werror 判错。
+          # 在声明后补 deptsiz.d32 = 0（源码第 2420 行已有同样写法），
+          # 只影响调试打印取值，不改变传输完成判断与 USB 行为。
+          OTG_C="$WORK/common/drivers/amlogic/usb/dwc_otg/310/dwc_otg_pcd_intr.c"
+          if [ -f "$OTG_C" ]; then
+            python3 - "$OTG_C" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf8', errors='replace').read()
+          anchor = '\tdeptsiz_data_t deptsiz;\n\tdev_dma_desc_sts_t desc_sts;'
+          guard = '\tdeptsiz_data_t deptsiz;\n\tdeptsiz.d32 = 0;\n\tdev_dma_desc_sts_t desc_sts;'
+          if anchor in s:
+              s = s.replace(anchor, guard, 1)
+              open(p, 'w', encoding='utf8').write(s)
+              print('  已给 complete_ep 的 deptsiz 补初值 0')
+          elif '\tdeptsiz_data_t deptsiz;\n\tdeptsiz.d32 = 0;\n\tdev_dma_desc_sts_t desc_sts;' in s:
+              print('  deptsiz 初值已存在，跳过')
+          else:
+              print('  错误：dwc_otg_pcd_intr.c 锚点没匹配，停在编译之前')
+              sys.exit(1)
+          PY
+          else
+            echo "  错误：缺 dwc_otg_pcd_intr.c，停在编译之前"; exit 1
+          fi
+          grep -A1 'deptsiz_data_t deptsiz;' "$OTG_C" | grep -q 'deptsiz.d32 = 0;' || { echo "  初值没落地"; exit 1; }
+
           echo "===== 2. 自备固件放置（Base64 文本还原）====="
           echo "  $NOTE_FW_SAME"
           echo "  $WIFI_FW_1($WIFI_FW_1_SIZE, $WIFI_FW_1_SHA256)"
@@ -1465,7 +1499,8 @@ jobs:
           export ANDROID_BUILD_TYPE=64
           # 第 37 版补 1：老编译器对上游驱动的 stringop-overflow 误报降为警告，
           # 与 1.6 段的长度守卫双保险，避免内核编译被 -Werror 中途打断
-          export KCFLAGS="-Wno-error=stringop-overflow"
+          # 第 37 版补 2：同理放行 maybe-uninitialized，与 1.7 段的初值补齐双保险
+          export KCFLAGS="-Wno-error=stringop-overflow -Wno-error=maybe-uninitialized"
           # 第 8 版补 1：关掉语言环境，老分词工具在新系统上会因此崩溃
           export LC_ALL=C
           # 第 10 版：分词工具（flex）= 把描述文件转成代码的小工具
